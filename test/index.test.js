@@ -8,9 +8,14 @@ import { Video as SDKVideo } from '@renmu/bili-api';
 
 test('the Bilibili button is independent of resolver matching', () => {
   const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
-  const [button] = manifest.browser.anchors;
+  const [button, card] = manifest.browser.anchors;
+  assert.equal(card.mounts[0].showOn, 'hover');
+  assert.equal(card.mounts[0].all, true);
+  assert.equal(card.source.attribute, 'href');
+  assert.equal(button.mounts[0].showOn, undefined);
   assert.equal(button.id, 'video');
   assert.equal(button.cookies, true);
+  assert.match(button.style, /background-color: #00aeec/);
   assert.ok(button.urls.includes('*://*.bilibili.com/video/*'));
   assert.ok(manifest.scripts.every(script => !('anchors' in script)));
   assert.ok(manifest.scripts.find(script => script.event === 'onResolve').match.urls.includes('*://*.bilibili.com/video/*'));

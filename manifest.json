@@ -19,6 +19,17 @@
           { "selector": ".video-toolbar-container .video-toolbar-left", "placement": "right" }
         ],
         "title": "下载视频",
+        "style": "height: 32px; padding: 0 12px; border-radius: 8px; background-color: #00aeec; color: #fff; border: none; font-weight: 500;",
+        "cookies": true
+      },
+      {
+        "id": "card",
+        "urls": ["https://www.bilibili.com/"],
+        "mounts": [
+          { "selector": ".bili-video-card__image", "placement": "top-left", "all": true, "showOn": "hover" }
+        ],
+        "source": { "closest": ".bili-video-card", "selector": "a[href*='/video/']", "attribute": "href" },
+        "style": "width: 30px; height: 30px; border-radius: 8px; background: white;",
         "cookies": true
       }
     ]
