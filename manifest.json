@@ -4,10 +4,24 @@
   "title": "哔哩哔哩",
   "description": "哔哩哔哩视频下载扩展，支持批量下载分P视频和自动合并音视频",
   "icon": "icon.png",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "homepage": "https://github.com/monkeyWie/gopeed-extension-bilibili",
   "repository": {
     "url": "https://github.com/monkeyWie/gopeed-extension-bilibili"
+  },
+  "browser": {
+    "anchors": [
+      {
+        "id": "video",
+        "urls": ["*://*.bilibili.com/video/*", "*://b23.tv/*"],
+        "mounts": [
+          { "selector": ":is(#arc_toolbar_report, .video-toolbar-container) .video-toolbar-right", "placement": "left" },
+          { "selector": ".video-toolbar-container .video-toolbar-left", "placement": "right" }
+        ],
+        "title": "下载视频",
+        "cookies": true
+      }
+    ]
   },
   "scripts": [
     {
