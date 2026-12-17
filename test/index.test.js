@@ -11,6 +11,9 @@ test('the Bilibili button is independent of resolver matching', () => {
   const [button, card] = manifest.browser.anchors;
   assert.equal(card.mounts[0].showOn, 'hover');
   assert.equal(card.mounts[0].all, true);
+  assert.equal(card.tooltip, '下载视频');
+  assert.match(card.style, /--icon-color: #fff/);
+  assert.match(button.style, /--icon-color: currentColor/);
   assert.equal(card.source.attribute, 'href');
   assert.equal(button.mounts[0].showOn, undefined);
   assert.equal(button.id, 'video');

@@ -19,7 +19,8 @@
           { "selector": ".video-toolbar-container .video-toolbar-left", "placement": "right" }
         ],
         "title": "下载视频",
-        "style": "height: 32px; padding: 0 12px; border-radius: 8px; background-color: #00aeec; color: #fff; border: none; font-weight: 500;",
+        "tooltip": "使用 Gopeed 下载视频",
+        "style": "height: 32px; padding: 0 12px; border-radius: 8px; background-color: #00aeec; color: #fff; border: none; font-size: 14px; font-weight: 500; --icon-color: currentColor; --icon-size: 18px;",
         "cookies": true
       },
       {
@@ -29,7 +30,8 @@
           { "selector": ".bili-video-card__image", "placement": "top-left", "all": true, "showOn": "hover" }
         ],
         "source": { "closest": ".bili-video-card", "selector": "a[href*='/video/']", "attribute": "href" },
-        "style": "width: 30px; height: 30px; border-radius: 8px; background: white;",
+        "tooltip": "下载视频",
+        "style": "width: 30px; height: 30px; border: none; border-radius: 8px; background: rgba(0,0,0,0.65); --icon-color: #fff; --icon-size: 20px;",
         "cookies": true
       }
     ]
