@@ -4,10 +4,37 @@
   "title": "哔哩哔哩",
   "description": "哔哩哔哩视频下载扩展，支持批量下载分P视频和自动合并音视频",
   "icon": "icon.png",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "homepage": "https://github.com/monkeyWie/gopeed-extension-bilibili",
   "repository": {
     "url": "https://github.com/monkeyWie/gopeed-extension-bilibili"
+  },
+  "browser": {
+    "anchors": [
+      {
+        "id": "video",
+        "urls": ["*://*.bilibili.com/video/*", "*://b23.tv/*"],
+        "mounts": [
+          { "selector": ":is(#arc_toolbar_report, .video-toolbar-container) .video-toolbar-right", "placement": "left" },
+          { "selector": ".video-toolbar-container .video-toolbar-left", "placement": "right" }
+        ],
+        "title": "下载视频",
+        "tooltip": "使用 Gopeed 下载视频",
+        "style": "height: 32px; padding: 0 8px; border-radius: 4px; background-color: transparent; color: #61666d; border: none; box-shadow: none; gap: 6px; font-size: 14px; font-weight: 400; --hover-color: #00aeec; --icon-color: currentColor; --icon-size: 18px;",
+        "cookies": true
+      },
+      {
+        "id": "card",
+        "urls": ["https://www.bilibili.com/"],
+        "mounts": [
+          { "selector": ".bili-video-card__image", "placement": "top-left", "all": true, "showOn": "hover" }
+        ],
+        "source": { "closest": ".bili-video-card", "selector": "a[href*='/video/']", "attribute": "href" },
+        "tooltip": "下载视频",
+        "style": "width: 30px; height: 30px; border: none; border-radius: 8px; background: rgba(0,0,0,0.65); --icon-color: #fff; --icon-size: 20px;",
+        "cookies": true
+      }
+    ]
   },
   "scripts": [
     {

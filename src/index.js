@@ -2,9 +2,22 @@
 import { Video } from '@renmu/bili-api';
 import { enc } from './av2bv.js';
 
-function createVideo() {
-  // Keep the SDK's browser UA: anonymous playurl requests without it can require verification.
-  return new Video({ cookie: gopeed.settings.cookie?.trim() || undefined }, true);
+const HDR = 125;
+
+function videoHeaders(req) {
+  if (!req.extra?.header || !/(^|\.)bilibili\.com$/.test(new URL(req.rawUrl || req.url).hostname)) return;
+  const header = {};
+  for (const [name, value] of Object.entries(req.extra.header)) {
+    if (name.toLowerCase() === 'cookie') header.Cookie = value;
+    if (name.toLowerCase() === 'user-agent') header['User-Agent'] = value;
+  }
+  return Object.keys(header).length ? header : undefined;
+}
+
+function createVideo(header) {
+  const api = new Video({ cookie: header?.Cookie || gopeed.settings.cookie?.trim() || undefined }, true);
+  if (header?.['User-Agent']) api.request.defaults.headers['User-Agent'] = header['User-Agent'];
+  return api;
 }
 
 function getBvid(url) {
@@ -72,7 +85,8 @@ gopeed.events.onResolve(async (ctx) => {
   const filenameId = aid ? `av${aid}` : videoId.bvid;
 
   requireMergeRuntime();
-  const video = createVideo();
+  const header = videoHeaders(ctx.req);
+  const video = createVideo(header);
   const info = await video.info(videoId);
 
   // 判断是否为分P视频
@@ -103,6 +117,9 @@ gopeed.events.onResolve(async (ctx) => {
   }
 
   const files = [];
+  const browserPreview = !!ctx.req.browser?.anchor;
+  const batchQualities = new Map();
+  let hasHDR = false;
   try {
     for (const p of parts) {
       const labels = {
@@ -114,29 +131,125 @@ gopeed.events.onResolve(async (ctx) => {
         quality: gopeed.settings.quality,
       };
       // Resolve the actual track before naming; a requested quality may fall back.
-      const tracks = await mediaTracks(labels);
+      // Reuse the SDK client within this preview so it fetches signing metadata only once.
+      const tracks = await mediaTracks(labels, { api: video, header, includeChoices: true });
       labels.selectedQuality = tracks.quality;
       labels.resolution = tracks.resolution;
-      const blobUrl = await createMergedURL(labels);
+      const fileName = (resolution) =>
+        videoFilename(filenameId, info.title, resolution, isMultiPart ? p + 1 : undefined);
+      const hdr = tracks.qualities.find((choice) => choice.value === HDR);
+      if (hdr) hasHDR = true;
+      const qualities = tracks.qualities
+        .filter((choice) => choice.value !== HDR)
+        .map(({ value, label }) => {
+          batchQualities.set(value, { value, label });
+          return { value, label };
+        });
+      // HDR is its own DASH track, not a modifier that can be applied to every resolution.
+      const options = [{ ...audioOnlyField(), value: false }];
+      const defaults = { audioOnly: false };
+      if (hdr) {
+        defaults.dynamicRange = tracks.quality === HDR ? 'hdr' : 'standard';
+        options.push({
+          ...rangeField({
+            resolution: hdr.resolution,
+            standard: qualities.length > 0,
+          }),
+          value: defaults.dynamicRange,
+        });
+      }
+      if (qualities.length) {
+        const quality = tracks.standardQuality;
+        options.push({
+          ...qualityField(qualities),
+          value: quality,
+        });
+        if (tracks.quality !== HDR) defaults.quality = quality;
+      }
+      const previewSize = (track) => {
+        const size = track?.size && tracks.audioSize ? track.size + tracks.audioSize : 0;
+        // Remuxing changes container overhead even when both input lengths are known.
+        return { size, sizeEstimated: size > 0 };
+      };
+      const cover = info.pages[p].first_frame || info.pic;
       files.push({
-        name: videoFilename(filenameId, info.title, tracks.resolution, isMultiPart ? p + 1 : undefined),
-        req: { url: blobUrl, rawUrl: ctx.req.url, labels },
+        key: `video-${labels.cid}`,
+        name: fileName(tracks.resolution + (tracks.quality === HDR ? '.HDR' : '')),
+        ...(tracks.audioSize ? previewSize(tracks.qualities.find((t) => t.value === tracks.quality)) : {}),
+        ...(cover ? { thumbnail: cover.replace(/^http:/, 'https:') } : {}),
+        options,
+        onOptionsChange({ file, options: values }) {
+          const options = file.options;
+          if (values.audioOnly) {
+            return {
+              name: fileName(),
+              size: tracks.audioSize,
+              sizeEstimated: tracks.audioEstimated,
+              options: options.filter((field) => field.name === 'audioOnly'),
+            };
+          }
+          if (hdr && values.dynamicRange === 'hdr') {
+            return {
+              name: fileName(hdr.resolution + '.HDR'),
+              ...previewSize(hdr),
+              options: options.filter((field) => field.name !== 'quality'),
+            };
+          }
+          const track = tracks.qualities.find((choice) => choice.value === values.quality);
+          return { name: fileName(track?.resolution || tracks.resolution), ...previewSize(track), options };
+        },
+        req: {
+          // Native clients can open the default blob directly. Browser previews defer it until onStart.
+          url: browserPreview ? ctx.req.url : await createMergedURL(labels, { header }),
+          rawUrl: ctx.req.url,
+          labels,
+          ...(header ? { extra: { header } } : {}),
+          extension: { options: defaults },
+        },
       });
     }
   } catch (error) {
-    for (const file of files) await gopeed.runtime.blob.revokeObjectURL(file.req.url);
+    if (!browserPreview) {
+      for (const file of files) await gopeed.runtime.blob.revokeObjectURL(file.req.url);
+    }
     throw error;
   }
 
+  const batch = [audioOnlyField()];
+  if (hasHDR) batch.push(rangeField({ standard: batchQualities.size > 0 }));
+  if (batchQualities.size) batch.push(qualityField([...batchQualities.values()].sort((a, b) => b.value - a.value)));
+  const options = files.length > 1 ? batch : [];
+  options.push({ name: 'danmaku', title: '下载弹幕', type: 'boolean', value: false });
+  const byKey = new Map(files.map((file) => [file.key, file]));
   ctx.res = {
     ...(files.length > 1 ? { name: info.title } : {}),
+    options,
     range: false,
     files,
+    onOptionsChange({ res, options }) {
+      const next = [];
+      for (const file of res.files) {
+        const original = byKey.get(file.key);
+        if (!original) continue;
+        const values = Object.fromEntries(file.options.map((field) => [field.name, field.value]));
+        next.push({ ...file, ...original.onOptionsChange({ file, options: values }) });
+        if (options.danmaku) {
+          const { cid, p } = file.req.labels;
+          next.push({
+            key: `danmaku-${cid}`,
+            name: videoFilename(filenameId, info.title, null, isMultiPart ? Number(p) + 1 : undefined, '.xml'),
+            req: { url: danmakuURL(cid) },
+          });
+        }
+      }
+      return { files: next };
+    },
   };
 });
 
 /** @param { import('gopeed').OnStartContext } ctx */
 gopeed.events.onStart(async (ctx) => {
+  if (ctx.task.meta.req.labels.type === 'danmaku') return ctx.task.meta.req.setUrl(danmakuURL(ctx.task.meta.req.labels.cid));
   if (ctx.task.meta.req.labels.type === 'merged') {
     await refreshMergedURL(ctx.task);
   } else {
@@ -146,6 +259,7 @@ gopeed.events.onStart(async (ctx) => {
 
 /** @param { import('gopeed').OnErrorContext } ctx */
 gopeed.events.onError(async (ctx) => {
+  if (ctx.task.meta.req.labels.type === 'danmaku') return;
   if (ctx.task.meta.req.labels.type === 'merged') {
     const req = ctx.task.meta.req;
     const state = cdnState(req.labels);
@@ -195,9 +309,14 @@ function selectTrack(tracks, quality) {
   );
 }
 
-function videoFilename(id, title, resolution, part) {
+function danmakuURL(cid) {
+  if (!/^\d+$/.test(String(cid))) throw new MessageError('无效的弹幕分 P ID');
+  return `https://api.bilibili.com/x/v1/dm/list.so?oid=${cid}`;
+}
+
+function videoFilename(id, title, resolution, part, extension) {
   const prefix = `${id}.`;
-  const suffix = `${part === undefined ? '' : `(P${part})`}.${resolution}.mp4`;
+  const suffix = (part === undefined ? '' : `(P${part})`) + (extension || (resolution ? `.${resolution}.mp4` : '.m4a'));
   const encoder = new TextEncoder();
   // Gopeed truncates filenames to 100 UTF-8 bytes, preserving only the final extension.
   // Reserve the ID, part and resolution first so it never clips those fields.
@@ -264,8 +383,15 @@ function mediaURLs(track) {
       // Ignore malformed API entries.
     }
   }
-  if (!candidates.length) throw new MessageError('该音视频轨道没有可用的 HTTP 下载地址。');
   return candidates.sort((a, b) => a.priority - b.priority);
+}
+
+// An advertised profile without a usable media address is not a download choice.
+function availableTracks(tracks) {
+  if (!tracks?.length) return [];
+  const available = tracks.map((track) => ({ ...track, urls: mediaURLs(track) })).filter((track) => track.urls.length);
+  if (!available.length) throw new MessageError('该音视频轨道没有可用的 HTTP 下载地址。');
+  return available;
 }
 
 function samePair(a, b) {
@@ -282,10 +408,61 @@ function cdnState(labels) {
   return { failed: [], retries: 0, current: null };
 }
 
-async function mediaTracks(labels) {
-  const cookie = gopeed.settings.cookie?.trim() || undefined;
-  const api = createVideo();
+function audioOnlyField() {
+  return {
+    name: 'audioOnly',
+    title: '仅下载音频',
+    type: 'boolean',
+    required: true,
+  };
+}
+
+function rangeField({ resolution, standard }) {
+  return {
+    name: 'dynamicRange',
+    title: '动态范围',
+    type: 'string',
+    required: true,
+    options: [
+      ...(standard ? [{ value: 'standard', label: '常规' }] : []),
+      { value: 'hdr', label: resolution ? 'HDR ' + resolution.toUpperCase() : 'HDR' },
+    ],
+  };
+}
+
+function qualityField(options) {
+  return { name: 'quality', title: '画质', type: 'number', required: true, options };
+}
+
+function trackBytes(track, seconds) {
+  const size = Number(track.size);
+  if (Number.isSafeInteger(size) && size > 0) return size;
+  const bytes = Math.round((Number(track.bandwidth) * seconds) / 8);
+  return Number.isSafeInteger(bytes) && bytes > 0 && seconds > 0 ? bytes : 0;
+}
+
+function qualityChoices(videos, formats, seconds) {
+  const choices = new Map();
+  for (const track of videos) {
+    const value = Number(track.id);
+    if (choices.has(value)) continue;
+    const resolution = trackResolution(track);
+    const format = formats?.find((format) => format.quality == value);
+    const label = format?.new_description || format?.display_desc || resolution;
+    choices.set(value, { value, label, resolution, size: trackBytes(track, seconds) });
+  }
+  return [...choices.values()].sort((a, b) => b.value - a.value);
+}
+
+async function mediaTracks(
+  labels,
+  { header, api = createVideo(header), includeChoices = false, selection, audioOnly = false } = {}
+) {
+  // Use browser cookies only with the Bilibili API, never an external media CDN.
+  const cookie = header?.Cookie ? undefined : gopeed.settings.cookie?.trim() || undefined;
   const params = playurlParams(labels);
+  if (includeChoices || (selection ?? labels.selectedQuality) == HDR) params.fnval |= 64;
+  if ((selection ?? labels.selectedQuality) == HDR) params.qn = HDR;
   const started = Date.now();
   const requestId = `${labels.bvid}/${labels.cid}/${started}`;
   gopeed.logger.debug(
@@ -293,9 +470,8 @@ async function mediaTracks(labels) {
     JSON.stringify({
       requestId,
       ...params,
-      requestedQuality: labels.selectedQuality ?? labels.quality,
-      hasCookie: !!cookie,
-      userAgent: api.request.defaults.headers['User-Agent'],
+      requestedQuality: selection ?? labels.selectedQuality ?? labels.quality,
+      hasCookie: !!(header?.Cookie || cookie),
     })
   );
   const result = await api.playurl(params);
@@ -322,13 +498,25 @@ async function mediaTracks(labels) {
   if (result.v_voucher) {
     throw new MessageError('B站要求风控验证，未返回视频地址。请在浏览器打开该视频完成验证后重试，或更新扩展 Cookie。');
   }
-  const quality = labels.selectedQuality ?? labels.quality ?? gopeed.settings.quality;
-  const video = selectTrack(result.dash?.video, quality);
-  const audio = selectTrack(result.dash?.audio);
+  const quality = selection ?? labels.selectedQuality ?? labels.quality ?? gopeed.settings.quality;
+  const audio = selectTrack(availableTracks(result.dash?.audio));
+  if (audioOnly) {
+    if (!audio) throw new MessageError('所选音频轨道已不可用，请重新解析。');
+    return { audio: audio.urls, userAgent: header?.['User-Agent'] };
+  }
+  const videos = availableTracks(result.dash?.video);
+  const standard = videos.filter((track) => track.id != HDR);
+  const standardTrack = selectTrack(standard, quality);
+  const video = includeChoices && !gopeed.settings.hdr && standardTrack ? standardTrack : selectTrack(videos, quality);
   if (!video || !audio) throw new MessageError('该视频未提供可合并的 DASH 音视频轨道，请检查登录状态和画质设置。');
   const resolution = trackResolution(video);
   // A refreshed URL must still match the filename shown when the task was created.
-  if (labels.selectedQuality != null && (video.id != labels.selectedQuality || resolution !== labels.resolution)) {
+  if (selection != null && selection != labels.selectedQuality) {
+    if (video.id != selection) throw new MessageError('所选画质无效，请重新解析视频。');
+  } else if (
+    labels.selectedQuality != null &&
+    (video.id != labels.selectedQuality || resolution !== labels.resolution)
+  ) {
     throw new MessageError('任务创建时的画质已不可用，请检查 Cookie 或重新创建任务以选择当前可用画质。');
   }
   gopeed.logger.debug(
@@ -340,11 +528,23 @@ async function mediaTracks(labels) {
       resolution,
     })
   );
-  return { video: mediaURLs(video), audio: mediaURLs(audio), cookie, quality: video.id, resolution };
+  const seconds = result.timelength > 0 ? Number(result.timelength) / 1000 : Number(result.dash.duration);
+  return {
+    audioSize: trackBytes(audio, seconds),
+    audioEstimated: !(Number.isSafeInteger(Number(audio.size)) && Number(audio.size) > 0),
+    video: video.urls,
+    audio: audio.urls,
+    cookie,
+    userAgent: header?.['User-Agent'],
+    quality: Number(video.id),
+    standardQuality: standardTrack && Number(standardTrack.id),
+    resolution,
+    qualities: includeChoices ? qualityChoices(videos, result.support_formats, seconds) : undefined,
+  };
 }
 
 function nextPair(tracks, state) {
-  const pairs = tracks.video.flatMap((video) =>
+  const pairs = (tracks.video || [{ origin: null }]).flatMap((video) =>
     tracks.audio.map((audio) => ({ video: video.origin, audio: audio.origin }))
   );
   // FFmpeg currently reports a job error, not always the failed input. Track
@@ -355,38 +555,59 @@ function nextPair(tracks, state) {
   return selected;
 }
 
-async function createMergedURL(labels, selected, preparedTracks) {
+async function createMergedURL(labels, { selected, preparedTracks, header }) {
   requireMergeRuntime();
   // Capture serializable task identity; never retain an event/task wrapper in the opener.
   const { bvid, cid, quality, selectedQuality, resolution } = labels;
   return await gopeed.runtime.blob.createObjectURL(
     async () => {
-      const tracks = preparedTracks || (await mediaTracks({ bvid, cid, quality, selectedQuality, resolution }));
+      const tracks =
+        preparedTracks || (await mediaTracks({ bvid, cid, quality, selectedQuality, resolution }, { header }));
       const cookie = tracks.cookie;
       const pair = selected || nextPair(tracks, { failed: [] });
-      const video = tracks.video.find((entry) => entry.origin === pair.video);
+      const video = tracks.video?.find((entry) => entry.origin === pair.video);
       const audio = tracks.audio.find((entry) => entry.origin === pair.audio);
-      if (!video || !audio) throw new MessageError('所选 CDN 已不在最新媒体地址列表中，请切换 CDN 重试。');
+      if ((tracks.video && !video) || !audio)
+        throw new MessageError('所选 CDN 已不在最新媒体地址列表中，请切换 CDN 重试。');
       const headers = {
         Referer: `https://www.bilibili.com/video/${bvid}`,
       };
+      if (tracks.userAgent) headers['User-Agent'] = tracks.userAgent;
+      if (!video) {
+        const response = await fetch(audio.url, { headers });
+        if (!response.ok || !response.body) {
+          await response.body?.cancel();
+          throw new MessageError('音频下载失败，请稍后重试。');
+        }
+        return response.body;
+      }
       if (cookie) headers.Cookie = cookie;
       return gopeed.runtime.ffmpeg.merge({
         video: { url: video.url, headers },
         audio: { url: audio.url, headers },
       });
     },
-    { contentType: 'video/mp4', range: false }
+    { contentType: preparedTracks && !preparedTracks.video ? 'audio/mp4' : 'video/mp4', range: false }
   );
 }
 
 async function refreshMergedURL(task) {
   const req = task.meta.req;
   const previous = req.url;
+  const options = req.extension?.options || {};
+  // Previously created tasks used a string mode.
+  const audioOnly = options.audioOnly === true || (options.audioOnly == null && options.mode === 'audio');
+  const quality = audioOnly ? undefined : options.dynamicRange === 'hdr' ? HDR : options.quality;
+  if (quality != null && !Number.isInteger(quality)) throw new MessageError('所选画质无效，请重新解析视频。');
+  // Validate against the current DASH tracks instead of storing a second option list in labels.
+  const tracks = await mediaTracks(req.labels, { header: videoHeaders(req), selection: quality, audioOnly });
+  if (quality != null && quality != req.labels.selectedQuality) {
+    await req.putLabel('selectedQuality', String(tracks.quality));
+    await req.putLabel('resolution', tracks.resolution);
+  }
   const state = cdnState(req.labels);
-  const tracks = await mediaTracks(req.labels);
   state.current = nextPair(tracks, state);
-  const next = await createMergedURL(req.labels, state.current, tracks);
+  const next = await createMergedURL(req.labels, { selected: state.current, preparedTracks: tracks });
   try {
     await req.putLabel('mergeCdnState', JSON.stringify(state));
     await req.setUrl(next);
@@ -394,7 +615,7 @@ async function refreshMergedURL(task) {
     await gopeed.runtime.blob.revokeObjectURL(next);
     throw error;
   }
-  if (previous !== next) {
+  if (previous !== next && previous !== req.rawUrl) {
     try {
       await gopeed.runtime.blob.revokeObjectURL(previous);
     } catch (_) {
