@@ -1,4 +1,5 @@
 /* eslint-env es6 */
+import { deflateSync, inflateSync } from 'fflate';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -18,7 +19,7 @@ test('the Bilibili button is independent of resolver matching', () => {
   assert.equal(button.mounts[0].showOn, undefined);
   assert.equal(button.id, 'video');
   assert.equal(button.cookies, true);
-  assert.match(button.style, /background-color: #00aeec/);
+  assert.match(button.style, /background-color: transparent/);
   assert.ok(button.urls.includes('*://*.bilibili.com/video/*'));
   assert.ok(manifest.scripts.every(script => !('anchors' in script)));
   assert.ok(manifest.scripts.find(script => script.event === 'onResolve').match.urls.includes('*://*.bilibili.com/video/*'));
@@ -137,7 +138,7 @@ function setup(options = {}) {
     enc,
     gopeed,
     URL,
-    TextEncoder,
+    TextEncoder, TextDecoder, ReadableStream, inflateSync,
     MessageError,
     AbortController,
     setTimeout,
@@ -228,7 +229,7 @@ test('HDR is offered only for usable tracks, selects the exact profile and canno
   const [first, second] = res.files;
   assert.deepEqual(
     Array.from(res.options, (f) => f.name),
-    ['audioOnly', 'dynamicRange', 'quality']
+    ['audioOnly', 'dynamicRange', 'quality','danmaku']
   );
   assert.deepEqual(
     Array.from(second.options, (f) => f.name),
@@ -276,7 +277,7 @@ test('an advertised HDR profile with no playable URL stays out of the row and ba
   for (const row of [res, ...res.files]) {
     assert.deepEqual(
       Array.from(row.options, (field) => field.name),
-      ['audioOnly', 'quality']
+      row===res?['audioOnly','quality','danmaku']:['audioOnly', 'quality']
     );
     assert.deepEqual(
       Array.from(qualityField(row).options, (option) => option.value),
@@ -332,7 +333,7 @@ test('only audio streams M4A without video or credentials, including on CDN retr
 test('browser selections cannot silently switch to an unavailable quality', async () => {
   const h = setup();
   const res = await h.resolve('', 'video');
-  assert.equal(res.options, undefined);
+  assert.equal(res.options[0].name,'danmaku');
   const [file] = res.files;
   for (const quality of [32, '64']) {
     file.req.extension.options.quality = quality;
@@ -805,5 +806,46 @@ test('browser Cookie and UA override settings when resolving and refreshing, wit
 
 function preview(file, changes) {
   const values = { ...file.req.extension.options, ...changes };
-  return file.onOptionsChange({ name: file.name, options: file.options.map(f => ({ ...f, value: values[f.name] })), values });
+  return file.onOptionsChange({ file: {...file, options: file.options.map(f => ({ ...f, value: values[f.name] }))}, options:values });
 }
+
+test('danmaku is opt-in, lazy, reversible, and restored through a fresh Blob', async () => {
+  const xml = '<i><d p="1">测试</d></i>';
+  const urls = [];
+  const h = setup({parts:2,fetch:async url=>{
+    urls.push(url);
+    return new Response(urls.length===1 ? deflateSync(new TextEncoder().encode(xml)) : xml);
+  }});
+  const res = await h.resolve('', 'video');
+  assert.equal(res.options.find(f=>f.name==='danmaku').value,false);
+  const next = res.onOptionsChange({res,options:{danmaku:true}});
+  assert.equal(next.files.length,4);
+  assert.match(next.files[1].name,/\(P1\)\.xml$/);
+  assert.match(next.files[3].name,/\(P2\)\.xml$/);
+  assert.equal(res.onOptionsChange({res:next,options:{danmaku:false}}).files.length,2);
+  assert.equal(h.blobs.size,0);
+  const task=h.task(next.files[1]);
+  for(let i=0;i<2;i++){
+    await h.handlers.onStart({task});
+    assert.equal(h.blobs.size,1);
+    const stream=await h.blobs.get(task.meta.req.url).open();
+    assert.equal(await new Response(stream).text(),xml);
+    assert.match(urls[i],/oid=100$/);
+  }
+  assert.equal(h.merges.length,0);
+});
+
+test('DASH byte estimates follow quality, HDR and audio without fetching again',async()=>{
+  const h=setup({playurlResult:{timelength:10000,dash:{
+    video:[{id:80,bandwidth:800000,baseUrl:'https://cdn/80'},{id:64,size:500000,baseUrl:'https://cdn/64'},{id:125,bandwidth:1600000,baseUrl:'https://cdn/125'}],
+    audio:[{id:30280,bandwidth:80000,baseUrl:'https://cdn/audio'}]
+  }}});
+  const res=await h.resolve('', 'video');
+  const [file]=res.files;
+  assert.equal(file.size,1100000);
+  assert.equal(file.sizeEstimated,true);
+  assert.equal(preview(file,{quality:64}).size,600000);
+  assert.equal(preview(file,{dynamicRange:'hdr'}).size,2100000);
+  assert.equal(preview(file,{audioOnly:true}).size,100000);
+  assert.equal(h.calls.filter(c=>c.kind==='playurl').length,1);
+});

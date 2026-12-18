@@ -1,4 +1,5 @@
 /* eslint-env es6 */
+import { inflateSync } from 'fflate';
 import { Video } from '@renmu/bili-api';
 import { enc } from './av2bv.js';
 
@@ -166,23 +167,37 @@ gopeed.events.onResolve(async (ctx) => {
         });
         if (tracks.quality !== HDR) defaults.quality = quality;
       }
+      const previewSize = (track) => {
+        const size = track?.size && tracks.audioSize ? track.size + tracks.audioSize : 0;
+        // Remuxing changes container overhead even when both input lengths are known.
+        return { size, sizeEstimated: size > 0 };
+      };
       const cover = info.pages[p].first_frame || info.pic;
       files.push({
+        key: `video-${labels.cid}`,
         name: fileName(tracks.resolution + (tracks.quality === HDR ? '.HDR' : '')),
+        ...(tracks.audioSize ? previewSize(tracks.qualities.find((t) => t.value === tracks.quality)) : {}),
         ...(cover ? { thumbnail: cover.replace(/^http:/, 'https:') } : {}),
         options,
-        onOptionsChange({ options, values }) {
+        onOptionsChange({ file, options: values }) {
+          const options = file.options;
           if (values.audioOnly) {
-            return { name: fileName(), options: options.filter((field) => field.name === 'audioOnly') };
+            return {
+              name: fileName(),
+              size: tracks.audioSize,
+              sizeEstimated: tracks.audioEstimated,
+              options: options.filter((field) => field.name === 'audioOnly'),
+            };
           }
           if (hdr && values.dynamicRange === 'hdr') {
             return {
               name: fileName(hdr.resolution + '.HDR'),
+              ...previewSize(hdr),
               options: options.filter((field) => field.name !== 'quality'),
             };
           }
           const track = tracks.qualities.find((choice) => choice.value === values.quality);
-          return { name: fileName(track?.resolution || tracks.resolution), options };
+          return { name: fileName(track?.resolution || tracks.resolution), ...previewSize(track), options };
         },
         req: {
           // Native clients can open the default blob directly. Browser previews defer it until onStart.
@@ -204,15 +219,42 @@ gopeed.events.onResolve(async (ctx) => {
   const batch = [audioOnlyField()];
   if (hasHDR) batch.push(rangeField({ standard: batchQualities.size > 0 }));
   if (batchQualities.size) batch.push(qualityField([...batchQualities.values()].sort((a, b) => b.value - a.value)));
+  const options = files.length > 1 ? batch : [];
+  options.push({ name: 'danmaku', title: '下载弹幕', type: 'boolean', value: false });
+  const byKey = new Map(files.map((file) => [file.key, file]));
   ctx.res = {
-    ...(files.length > 1 ? { name: info.title, options: batch } : {}),
+    ...(files.length > 1 ? { name: info.title } : {}),
+    options,
     range: false,
     files,
+    onOptionsChange({ res, options }) {
+      const next = [];
+      for (const file of res.files) {
+        const original = byKey.get(file.key);
+        if (!original) continue;
+        const values = Object.fromEntries(file.options.map((field) => [field.name, field.value]));
+        next.push({ ...file, ...original.onOptionsChange({ file, options: values }) });
+        if (options.danmaku) {
+          const { bvid, cid, p } = file.req.labels;
+          next.push({
+            key: `danmaku-${cid}`,
+            name: videoFilename(filenameId, info.title, null, isMultiPart ? Number(p) + 1 : undefined, '.xml'),
+            req: {
+              url: danmakuURL(cid),
+              rawUrl: file.req.rawUrl,
+              labels: { [gopeed.info.identity]: '1', type: 'danmaku', bvid, cid: String(cid) },
+            },
+          });
+        }
+      }
+      return { files: next };
+    },
   };
 });
 
 /** @param { import('gopeed').OnStartContext } ctx */
 gopeed.events.onStart(async (ctx) => {
+  if (ctx.task.meta.req.labels.type === 'danmaku') return refreshDanmaku(ctx.task.meta.req);
   if (ctx.task.meta.req.labels.type === 'merged') {
     await refreshMergedURL(ctx.task);
   } else {
@@ -222,6 +264,7 @@ gopeed.events.onStart(async (ctx) => {
 
 /** @param { import('gopeed').OnErrorContext } ctx */
 gopeed.events.onError(async (ctx) => {
+  if (ctx.task.meta.req.labels.type === 'danmaku') return;
   if (ctx.task.meta.req.labels.type === 'merged') {
     const req = ctx.task.meta.req;
     const state = cdnState(req.labels);
@@ -271,9 +314,57 @@ function selectTrack(tracks, quality) {
   );
 }
 
-function videoFilename(id, title, resolution, part) {
+function danmakuURL(cid) {
+  if (!/^\d+$/.test(String(cid))) throw new MessageError('无效的弹幕分 P ID');
+  return `https://api.bilibili.com/x/v1/dm/list.so?oid=${cid}`;
+}
+
+// Only allocate a Blob when starting a selected task. Recreate it on resume.
+async function refreshDanmaku(req) {
+  const url = danmakuURL(req.labels.cid);
+  const previous = req.url;
+  const next = await gopeed.runtime.blob.createObjectURL(
+    async () => {
+      const response = await fetch(url, { headers: { Referer: 'https://www.bilibili.com/' } });
+      if (!response.ok) throw new MessageError('弹幕下载失败，请稍后重试。');
+      let bytes = new Uint8Array(await response.arrayBuffer());
+      // Browsers decode deflate automatically; some native fetch implementations return raw DEFLATE.
+      const isXml = (data) => /^\s*(?:<\?xml[^>]*>\s*)?<i>/.test(new TextDecoder().decode(data.subarray(0, 512)));
+      if (!isXml(bytes)) {
+        try {
+          bytes = inflateSync(bytes);
+        } catch (_) {
+          throw new MessageError('弹幕响应格式异常。');
+        }
+        if (!isXml(bytes)) throw new MessageError('弹幕响应格式异常。');
+      }
+      return new ReadableStream({
+        start(controller) {
+          controller.enqueue(bytes);
+          controller.close();
+        },
+      });
+    },
+    { contentType: 'application/xml', range: false }
+  );
+  try {
+    await req.setUrl(next);
+  } catch (err) {
+    await gopeed.runtime.blob.revokeObjectURL(next);
+    throw err;
+  }
+  if (previous !== url && previous !== next) {
+    try {
+      await gopeed.runtime.blob.revokeObjectURL(previous);
+    } catch (_) {
+      /* expired */
+    }
+  }
+}
+
+function videoFilename(id, title, resolution, part, extension) {
   const prefix = `${id}.`;
-  const suffix = (part === undefined ? '' : `(P${part})`) + (resolution ? `.${resolution}.mp4` : '.m4a');
+  const suffix = (part === undefined ? '' : `(P${part})`) + (extension || (resolution ? `.${resolution}.mp4` : '.m4a'));
   const encoder = new TextEncoder();
   // Gopeed truncates filenames to 100 UTF-8 bytes, preserving only the final extension.
   // Reserve the ID, part and resolution first so it never clips those fields.
@@ -391,7 +482,14 @@ function qualityField(options) {
   return { name: 'quality', title: '画质', type: 'number', required: true, options };
 }
 
-function qualityChoices(videos, formats) {
+function trackBytes(track, seconds) {
+  const size = Number(track.size);
+  if (Number.isSafeInteger(size) && size > 0) return size;
+  const bytes = Math.round((Number(track.bandwidth) * seconds) / 8);
+  return Number.isSafeInteger(bytes) && bytes > 0 && seconds > 0 ? bytes : 0;
+}
+
+function qualityChoices(videos, formats, seconds) {
   const choices = new Map();
   for (const track of videos) {
     const value = Number(track.id);
@@ -399,7 +497,7 @@ function qualityChoices(videos, formats) {
     const resolution = trackResolution(track);
     const format = formats?.find((format) => format.quality == value);
     const label = format?.new_description || format?.display_desc || resolution;
-    choices.set(value, { value, label, resolution });
+    choices.set(value, { value, label, resolution, size: trackBytes(track, seconds) });
   }
   return [...choices.values()].sort((a, b) => b.value - a.value);
 }
@@ -478,7 +576,10 @@ async function mediaTracks(
       resolution,
     })
   );
+  const seconds = result.timelength > 0 ? Number(result.timelength) / 1000 : Number(result.dash.duration);
   return {
+    audioSize: trackBytes(audio, seconds),
+    audioEstimated: !(Number.isSafeInteger(Number(audio.size)) && Number(audio.size) > 0),
     video: video.urls,
     audio: audio.urls,
     cookie,
@@ -486,7 +587,7 @@ async function mediaTracks(
     quality: Number(video.id),
     standardQuality: standardTrack && Number(standardTrack.id),
     resolution,
-    qualities: includeChoices ? qualityChoices(videos, result.support_formats) : undefined,
+    qualities: includeChoices ? qualityChoices(videos, result.support_formats, seconds) : undefined,
   };
 }
 

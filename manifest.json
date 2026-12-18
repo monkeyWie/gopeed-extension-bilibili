@@ -20,7 +20,7 @@
         ],
         "title": "下载视频",
         "tooltip": "使用 Gopeed 下载视频",
-        "style": "height: 32px; padding: 0 12px; border-radius: 8px; background-color: #00aeec; color: #fff; border: none; font-size: 14px; font-weight: 500; --icon-color: currentColor; --icon-size: 18px;",
+        "style": "height: 32px; padding: 0 8px; border-radius: 4px; background-color: transparent; color: #61666d; border: none; box-shadow: none; gap: 6px; font-size: 14px; font-weight: 400; --hover-color: #00aeec; --icon-color: currentColor; --icon-size: 18px;",
         "cookies": true
       },
       {
