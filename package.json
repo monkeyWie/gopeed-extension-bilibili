@@ -27,7 +27,6 @@
   },
   "dependencies": {
     "@renmu/bili-api": "2.15.2",
-    "fflate": "^0.8.4",
     "gopeed-polyfill-webpack-plugin": "^1.0.7"
   }
 }

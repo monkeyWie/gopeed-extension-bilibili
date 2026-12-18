@@ -1,5 +1,4 @@
 /* eslint-env es6 */
-import { inflateSync } from 'fflate';
 import { Video } from '@renmu/bili-api';
 import { enc } from './av2bv.js';
 
@@ -235,15 +234,11 @@ gopeed.events.onResolve(async (ctx) => {
         const values = Object.fromEntries(file.options.map((field) => [field.name, field.value]));
         next.push({ ...file, ...original.onOptionsChange({ file, options: values }) });
         if (options.danmaku) {
-          const { bvid, cid, p } = file.req.labels;
+          const { cid, p } = file.req.labels;
           next.push({
             key: `danmaku-${cid}`,
             name: videoFilename(filenameId, info.title, null, isMultiPart ? Number(p) + 1 : undefined, '.xml'),
-            req: {
-              url: danmakuURL(cid),
-              rawUrl: file.req.rawUrl,
-              labels: { [gopeed.info.identity]: '1', type: 'danmaku', bvid, cid: String(cid) },
-            },
+            req: { url: danmakuURL(cid) },
           });
         }
       }
@@ -254,7 +249,7 @@ gopeed.events.onResolve(async (ctx) => {
 
 /** @param { import('gopeed').OnStartContext } ctx */
 gopeed.events.onStart(async (ctx) => {
-  if (ctx.task.meta.req.labels.type === 'danmaku') return refreshDanmaku(ctx.task.meta.req);
+  if (ctx.task.meta.req.labels.type === 'danmaku') return ctx.task.meta.req.setUrl(danmakuURL(ctx.task.meta.req.labels.cid));
   if (ctx.task.meta.req.labels.type === 'merged') {
     await refreshMergedURL(ctx.task);
   } else {
@@ -317,49 +312,6 @@ function selectTrack(tracks, quality) {
 function danmakuURL(cid) {
   if (!/^\d+$/.test(String(cid))) throw new MessageError('无效的弹幕分 P ID');
   return `https://api.bilibili.com/x/v1/dm/list.so?oid=${cid}`;
-}
-
-// Only allocate a Blob when starting a selected task. Recreate it on resume.
-async function refreshDanmaku(req) {
-  const url = danmakuURL(req.labels.cid);
-  const previous = req.url;
-  const next = await gopeed.runtime.blob.createObjectURL(
-    async () => {
-      const response = await fetch(url, { headers: { Referer: 'https://www.bilibili.com/' } });
-      if (!response.ok) throw new MessageError('弹幕下载失败，请稍后重试。');
-      let bytes = new Uint8Array(await response.arrayBuffer());
-      // Browsers decode deflate automatically; some native fetch implementations return raw DEFLATE.
-      const isXml = (data) => /^\s*(?:<\?xml[^>]*>\s*)?<i>/.test(new TextDecoder().decode(data.subarray(0, 512)));
-      if (!isXml(bytes)) {
-        try {
-          bytes = inflateSync(bytes);
-        } catch (_) {
-          throw new MessageError('弹幕响应格式异常。');
-        }
-        if (!isXml(bytes)) throw new MessageError('弹幕响应格式异常。');
-      }
-      return new ReadableStream({
-        start(controller) {
-          controller.enqueue(bytes);
-          controller.close();
-        },
-      });
-    },
-    { contentType: 'application/xml', range: false }
-  );
-  try {
-    await req.setUrl(next);
-  } catch (err) {
-    await gopeed.runtime.blob.revokeObjectURL(next);
-    throw err;
-  }
-  if (previous !== url && previous !== next) {
-    try {
-      await gopeed.runtime.blob.revokeObjectURL(previous);
-    } catch (_) {
-      /* expired */
-    }
-  }
 }
 
 function videoFilename(id, title, resolution, part, extension) {

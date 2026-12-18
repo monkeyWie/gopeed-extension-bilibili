@@ -1,5 +1,4 @@
 /* eslint-env es6 */
-import { deflateSync, inflateSync } from 'fflate';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
@@ -138,7 +137,7 @@ function setup(options = {}) {
     enc,
     gopeed,
     URL,
-    TextEncoder, TextDecoder, ReadableStream, inflateSync,
+    TextEncoder, TextDecoder, ReadableStream,
     MessageError,
     AbortController,
     setTimeout,
@@ -809,13 +808,8 @@ function preview(file, changes) {
   return file.onOptionsChange({ file: {...file, options: file.options.map(f => ({ ...f, value: values[f.name] }))}, options:values });
 }
 
-test('danmaku is opt-in, lazy, reversible, and restored through a fresh Blob', async () => {
-  const xml = '<i><d p="1">测试</d></i>';
-  const urls = [];
-  const h = setup({parts:2,fetch:async url=>{
-    urls.push(url);
-    return new Response(urls.length===1 ? deflateSync(new TextEncoder().encode(xml)) : xml);
-  }});
+test('danmaku is opt-in, reversible and uses direct HTTP URLs', async () => {
+  const h = setup({parts:2});
   const res = await h.resolve('', 'video');
   assert.equal(res.options.find(f=>f.name==='danmaku').value,false);
   const next = res.onOptionsChange({res,options:{danmaku:true}});
@@ -824,13 +818,10 @@ test('danmaku is opt-in, lazy, reversible, and restored through a fresh Blob', a
   assert.match(next.files[3].name,/\(P2\)\.xml$/);
   assert.equal(res.onOptionsChange({res:next,options:{danmaku:false}}).files.length,2);
   assert.equal(h.blobs.size,0);
-  const task=h.task(next.files[1]);
-  for(let i=0;i<2;i++){
-    await h.handlers.onStart({task});
-    assert.equal(h.blobs.size,1);
-    const stream=await h.blobs.get(task.meta.req.url).open();
-    assert.equal(await new Response(stream).text(),xml);
-    assert.match(urls[i],/oid=100$/);
+  for (const [index,cid] of [[1,100],[3,101]]) {
+    const req=next.files[index].req;
+    assert.deepEqual(Object.keys(req),['url']);
+    assert.equal(req.url,'https://api.bilibili.com/x/v1/dm/list.so?oid='+cid);
   }
   assert.equal(h.merges.length,0);
 });
