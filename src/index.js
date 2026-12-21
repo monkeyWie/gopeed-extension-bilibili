@@ -555,6 +555,74 @@ function nextPair(tracks, state) {
   return selected;
 }
 
+// Bilibili CDN validators can vary by offset. Keep one signed URL per
+// track and verify the byte ranges before forwarding chunks to FFmpeg.
+function openTrack(url, headers, signal) {
+  const chunkSize = 8 * 1024 * 1024;
+  let offset = 0;
+  let total;
+  let end;
+  let reader;
+  let cancelled = false;
+
+  return new ReadableStream({
+    async pull(controller) {
+      while (!cancelled) {
+        if (!reader) {
+          const last = Math.min(offset + chunkSize, total ?? Infinity) - 1;
+          const response = await fetch(url, {
+            headers: { ...headers, Range: `bytes=${offset}-${last}`, 'Accept-Encoding': 'identity' },
+            signal,
+          });
+          const range = response.headers.get('Content-Range');
+          const length = response.headers.get('Content-Length');
+          const encoding = response.headers.get('Content-Encoding');
+          const match = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(range);
+          if (response.status === 206 && match && Number(match[1]) === offset &&
+              Number(match[2]) >= offset && Number(match[2]) <= last &&
+              Number.isSafeInteger(Number(match[3])) && Number(match[3]) > Number(match[2]) &&
+              (total === undefined || total === Number(match[3]))) {
+            total = Number(match[3]);
+            end = Number(match[2]) + 1;
+          } else if (response.status === 200 && !offset && !range) {
+            // A server may ignore the first Range and stream the full track.
+            total = end = length == null ? Infinity : Number(length);
+          } else {
+            end = 0;
+          }
+          if (cancelled || !response.body || !(end > offset) ||
+              (encoding && encoding.toLowerCase() !== 'identity') ||
+              (length != null && Number(length) !== end - offset)) {
+            await response.body?.cancel();
+            if (cancelled) return;
+            throw new MessageError(`媒体分段响应无效，HTTP ${response.status}。`);
+          }
+          reader = response.body.getReader();
+        }
+        const { done, value } = await reader.read();
+        if (cancelled) return;
+        if (!done) {
+          offset += value.byteLength;
+          if (offset > end) {
+            await reader.cancel();
+            throw new MessageError('媒体分段超出预期长度。');
+          }
+          controller.enqueue(value);
+          return;
+        }
+        reader.releaseLock();
+        reader = undefined;
+        if (end !== Infinity && offset !== end) throw new MessageError('媒体分段不完整。');
+        if (offset === total || total === Infinity) return controller.close();
+      }
+    },
+    cancel(reason) {
+      cancelled = true;
+      return reader?.cancel(reason);
+    },
+  });
+}
+
 async function createMergedURL(labels, { selected, preparedTracks, header }) {
   requireMergeRuntime();
   // Capture serializable task identity; never retain an event/task wrapper in the opener.
@@ -580,6 +648,14 @@ async function createMergedURL(labels, { selected, preparedTracks, header }) {
           throw new MessageError('音频下载失败，请稍后重试。');
         }
         return response.body;
+      }
+      if (gopeed.runtime.ffmpeg.supportsInputFactory) {
+        return gopeed.runtime.ffmpeg.merge({
+          inputs: ({ signal }) => ({
+            video: openTrack(video.url, headers, signal),
+            audio: openTrack(audio.url, headers, signal),
+          }),
+        });
       }
       if (cookie) headers.Cookie = cookie;
       return gopeed.runtime.ffmpeg.merge({
