@@ -112,6 +112,7 @@ function setup(options = {}) {
     logger: { debug() {} },
     runtime: {
       ffmpeg: {
+        supportsInputFactory: true,
         merge(args) {
           merges.push(args);
           return { stream: merges.length };
@@ -366,55 +367,6 @@ test('one lazy merged MP4 per part; unknown size and no output ranges', async ()
     h.calls.filter((c) => c.kind === 'playurl').map((c) => c.args.cid),
     [101, 102, 101, 102]
   );
-});
-
-test('DASH streams make one full request per track, lazily and without browser credentials', async () => {
-  const requests = [];
-  const h = setup({
-    fetch: async (url, init) => {
-      const body = new ReadableStream();
-      requests.push({ url, ...init, body });
-      return { status: 200, body };
-    },
-  });
-  h.gopeed.runtime.ffmpeg.supportsInputFactory = true;
-  const res = await h.resolve('', 'video', { Cookie: 'browser-only', 'User-Agent': 'Browser' });
-  await h.handlers.onStart({ task: h.task(res.files[0]) });
-  const open = h.blobs.get(res.files[0].req.url).open;
-  await open();
-  assert.equal(requests.length, 0);
-  const { signal } = new AbortController();
-  const first = await h.merges[0].inputs({ signal });
-  assert.equal(first.video, requests[0].body);
-  assert.equal(first.audio, requests[1].body);
-  assert.deepEqual(requests.map(r => r.url), ['https://cdn/video80', 'https://cdn/audio80']);
-  for (const req of requests) {
-    assert.equal(req.signal, signal);
-    assert.equal(req.headers.Referer, `https://www.bilibili.com/video/${bvid}`);
-    assert.equal(req.headers['User-Agent'], 'Browser');
-    assert.equal(req.headers.Cookie, undefined);
-    assert.equal(req.headers.Range, undefined);
-  }
-  await open();
-  const second = await h.merges[1].inputs({ signal });
-  assert.notEqual(second.video, first.video);
-  assert.notEqual(second.audio, first.audio);
-});
-
-test('DASH rejects an unexpected partial response or failed input before merging', async () => {
-  for (const status of [206, 403]) {
-    let cancelled = false;
-    const h = setup({
-      fetch: async url => url.endsWith('video80')
-        ? { status, body: { cancel: () => { cancelled = true; } } }
-        : { status: 200, body: new ReadableStream() },
-    });
-    h.gopeed.runtime.ffmpeg.supportsInputFactory = true;
-    const res = await h.resolve();
-    await h.blobs.get(res.files[0].req.url).open();
-    await assert.rejects(h.merges[0].inputs({ signal: new AbortController().signal }), new RegExp('HTTP ' + status));
-    assert.ok(cancelled);
-  }
 });
 
 test('each Blob open refreshes URLs and creates a fresh merge with authenticated HTTP inputs', async () => {

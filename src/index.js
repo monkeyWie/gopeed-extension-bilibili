@@ -555,17 +555,6 @@ function nextPair(tracks, state) {
   return selected;
 }
 
-// Some Bilibili CDNs return different validators for different offsets of
-// one DASH track. Read it in a single response instead of mixing ranges.
-async function openTrack(url, headers, signal) {
-  const response = await fetch(url, { headers, signal });
-  if (response.status !== 200 || !response.body) {
-    await response.body?.cancel();
-    throw new MessageError(`媒体下载失败，HTTP ${response.status}，请稍后重试。`);
-  }
-  return response.body;
-}
-
 async function createMergedURL(labels, { selected, preparedTracks, header }) {
   requireMergeRuntime();
   // Capture serializable task identity; never retain an event/task wrapper in the opener.
@@ -592,18 +581,6 @@ async function createMergedURL(labels, { selected, preparedTracks, header }) {
         }
         return response.body;
       }
-      if (gopeed.runtime.ffmpeg.supportsInputFactory) {
-        return gopeed.runtime.ffmpeg.merge({
-          inputs: async ({ signal }) => {
-            const [videoStream, audioStream] = await Promise.all([
-              openTrack(video.url, headers, signal),
-              openTrack(audio.url, headers, signal),
-            ]);
-            return { video: videoStream, audio: audioStream };
-          },
-        });
-      }
-      // Keep the HTTP descriptor API for hosts without stream factories.
       if (cookie) headers.Cookie = cookie;
       return gopeed.runtime.ffmpeg.merge({
         video: { url: video.url, headers },
