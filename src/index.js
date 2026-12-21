@@ -555,45 +555,15 @@ function nextPair(tracks, state) {
   return selected;
 }
 
-// Each track needs its exact size for Blob seeks. Preview sizes may be estimated.
+// Some Bilibili CDNs return different validators for different offsets of
+// one DASH track. Read it in a single response instead of mixing ranges.
 async function openTrack(url, headers, signal) {
-  const fetchRange = (start, end) => fetch(url, {
-    headers: { ...headers, Range: `bytes=${start}-${end}`, 'Accept-Encoding': 'identity' },
-    signal,
-  });
-  const probe = await fetchRange(0, 0);
-  const range = probe.headers.get('Content-Range');
-  if (probe.status === 200 && !range && probe.body) return probe.body;
-  await probe.body?.cancel();
-  const size = Number(/^bytes 0-0\/(\d+)$/i.exec(range)?.[1]);
-  if (probe.status !== 206 || !Number.isSafeInteger(size) || size <= 0) {
-    throw new MessageError(`无法获取媒体轨道大小，HTTP ${probe.status}。`);
+  const response = await fetch(url, { headers, signal });
+  if (response.status !== 200 || !response.body) {
+    await response.body?.cancel();
+    throw new MessageError(`媒体下载失败，HTTP ${response.status}，请稍后重试。`);
   }
-
-  // FFmpeg schedules ranges against the local Blob. The CDN can return
-  // different ETags for different offsets on this same signed track URL.
-  const blob = gopeed.runtime.blob;
-  const local = await blob.createObjectURL(async ({ offset, end }) => {
-    const last = end < 0 ? size - 1 : end;
-    const response = await fetchRange(offset, last);
-    const length = response.headers.get('Content-Length');
-    const encoding = response.headers.get('Content-Encoding');
-    if (response.status !== 206 || !response.body ||
-        response.headers.get('Content-Range')?.toLowerCase() !== `bytes ${offset}-${last}/${size}` ||
-        (length != null && Number(length) !== last - offset + 1) ||
-        (encoding && encoding.toLowerCase() !== 'identity')) {
-      await response.body?.cancel();
-      throw new MessageError(`媒体分段响应无效，HTTP ${response.status}。`);
-    }
-    return response.body;
-  }, { size, range: true });
-  const revoke = () => Promise.resolve(blob.revokeObjectURL(local)).catch(() => {});
-  if (signal.aborted) {
-    await revoke();
-    throw new MessageError('已取消下载。');
-  }
-  signal.addEventListener('abort', revoke, { once: true });
-  return { url: local };
+  return response.body;
 }
 
 async function createMergedURL(labels, { selected, preparedTracks, header }) {
@@ -625,14 +595,15 @@ async function createMergedURL(labels, { selected, preparedTracks, header }) {
       if (gopeed.runtime.ffmpeg.supportsInputFactory) {
         return gopeed.runtime.ffmpeg.merge({
           inputs: async ({ signal }) => {
-            const [videoInput, audioInput] = await Promise.all([
+            const [videoStream, audioStream] = await Promise.all([
               openTrack(video.url, headers, signal),
               openTrack(audio.url, headers, signal),
             ]);
-            return { video: videoInput, audio: audioInput };
+            return { video: videoStream, audio: audioStream };
           },
         });
       }
+      // Keep the HTTP descriptor API for hosts without stream factories.
       if (cookie) headers.Cookie = cookie;
       return gopeed.runtime.ffmpeg.merge({
         video: { url: video.url, headers },

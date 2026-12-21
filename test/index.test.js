@@ -112,7 +112,6 @@ function setup(options = {}) {
     logger: { debug() {} },
     runtime: {
       ffmpeg: {
-        supportsInputFactory: !!options.streams,
         merge(args) {
           merges.push(args);
           return { stream: merges.length };
@@ -367,6 +366,55 @@ test('one lazy merged MP4 per part; unknown size and no output ranges', async ()
     h.calls.filter((c) => c.kind === 'playurl').map((c) => c.args.cid),
     [101, 102, 101, 102]
   );
+});
+
+test('DASH streams make one full request per track, lazily and without browser credentials', async () => {
+  const requests = [];
+  const h = setup({
+    fetch: async (url, init) => {
+      const body = new ReadableStream();
+      requests.push({ url, ...init, body });
+      return { status: 200, body };
+    },
+  });
+  h.gopeed.runtime.ffmpeg.supportsInputFactory = true;
+  const res = await h.resolve('', 'video', { Cookie: 'browser-only', 'User-Agent': 'Browser' });
+  await h.handlers.onStart({ task: h.task(res.files[0]) });
+  const open = h.blobs.get(res.files[0].req.url).open;
+  await open();
+  assert.equal(requests.length, 0);
+  const { signal } = new AbortController();
+  const first = await h.merges[0].inputs({ signal });
+  assert.equal(first.video, requests[0].body);
+  assert.equal(first.audio, requests[1].body);
+  assert.deepEqual(requests.map(r => r.url), ['https://cdn/video80', 'https://cdn/audio80']);
+  for (const req of requests) {
+    assert.equal(req.signal, signal);
+    assert.equal(req.headers.Referer, `https://www.bilibili.com/video/${bvid}`);
+    assert.equal(req.headers['User-Agent'], 'Browser');
+    assert.equal(req.headers.Cookie, undefined);
+    assert.equal(req.headers.Range, undefined);
+  }
+  await open();
+  const second = await h.merges[1].inputs({ signal });
+  assert.notEqual(second.video, first.video);
+  assert.notEqual(second.audio, first.audio);
+});
+
+test('DASH rejects an unexpected partial response or failed input before merging', async () => {
+  for (const status of [206, 403]) {
+    let cancelled = false;
+    const h = setup({
+      fetch: async url => url.endsWith('video80')
+        ? { status, body: { cancel: () => { cancelled = true; } } }
+        : { status: 200, body: new ReadableStream() },
+    });
+    h.gopeed.runtime.ffmpeg.supportsInputFactory = true;
+    const res = await h.resolve();
+    await h.blobs.get(res.files[0].req.url).open();
+    await assert.rejects(h.merges[0].inputs({ signal: new AbortController().signal }), new RegExp('HTTP ' + status));
+    assert.ok(cancelled);
+  }
 });
 
 test('each Blob open refreshes URLs and creates a fresh merge with authenticated HTTP inputs', async () => {
@@ -840,64 +888,4 @@ test('DASH byte estimates follow quality, HDR and audio without fetching again',
   assert.equal(preview(file,{dynamicRange:'hdr'}).size,2100000);
   assert.equal(preview(file,{audioOnly:true}).size,100000);
   assert.equal(h.calls.filter(c=>c.kind==='playurl').length,1);
-});
-
-async function dashInputs(fetch, signal = new AbortController().signal) {
-  const h = setup({ streams: true, fetch });
-  const res = await h.resolve('', 'video', { Cookie: 'browser-only', 'User-Agent': 'Browser' });
-  await h.handlers.onStart({ task: h.task(res.files[0]) });
-  await h.blobs.get(res.files[0].req.url).open();
-  return { h, inputs: await h.merges[0].inputs({ signal }) };
-}
-
-function partial(body, range, etag = '"A"') {
-  return new Response(body, { status: 206, headers: { 'Content-Range': 'bytes ' + range, ETag: etag } });
-}
-
-test('DASH forwards arbitrary Blob seeks with changing validators and revokes both URLs', async () => {
-  const calls = [];
-  const ac = new AbortController();
-  const { h, inputs } = await dashInputs(async (url, init) => {
-    const { headers } = init;
-    assert.equal(init.signal, ac.signal);
-    assert.equal(headers.Cookie, undefined);
-    assert.equal(headers.Referer, `https://www.bilibili.com/video/${bvid}`);
-    assert.equal(headers['User-Agent'], 'Browser');
-    assert.equal(headers['Accept-Encoding'], 'identity');
-    calls.push(headers.Range);
-    if (headers.Range === 'bytes=3-4') return partial('de', '3-4/5', '"B"');
-    if (headers.Range === 'bytes=0-2') return partial('abc', '0-2/5');
-    return partial('a', '0-0/5');
-  }, ac.signal);
-  assert.deepEqual(calls, ['bytes=0-0', 'bytes=0-0']);
-  assert.notEqual(inputs.video.url, inputs.audio.url);
-  for (const input of [inputs.video, inputs.audio]) {
-    const { open, config } = h.blobs.get(input.url);
-    assert.equal(config.range, true);
-    assert.equal(config.size, 5);
-    assert.equal(await new Response(await open({ offset: 3, end: -1 })).text(), 'de');
-    assert.equal(await new Response(await open({ offset: 0, end: 2 })).text(), 'abc');
-  }
-  assert.deepEqual(calls.slice(2), ['bytes=3-4', 'bytes=0-2', 'bytes=3-4', 'bytes=0-2']);
-  ac.abort();
-  assert.ok(!h.blobs.has(inputs.video.url) && !h.blobs.has(inputs.audio.url));
-});
-
-test('DASH refuses gaps, overlaps, size changes, bad lengths and mid-stream full responses', async () => {
-  for (const invalid of [
-    () => partial('a', '4-4/5'), () => partial('abc', '2-4/5'), () => partial('ab', '3-4/6'),
-    () => new Response('a', { status: 206, headers: { 'Content-Range': 'bytes 3-4/5', 'Content-Length': '1' } }),
-    () => new Response('abcde'), () => new Response('denied', { status: 403 }), () => new Response('ab', { status: 206 }),
-  ]) {
-    const { h, inputs } = await dashInputs(async (url, { headers }) =>
-      headers.Range === 'bytes=0-0' ? partial('a', '0-0/5') : invalid());
-    await assert.rejects(h.blobs.get(inputs.video.url).open({ offset: 3, end: 4 }), /媒体分段/);
-  }
-});
-
-test('DASH keeps sequential inputs for ignored ranges and rejects unknown totals', async () => {
-  const { inputs } = await dashInputs(async () => new Response('track'));
-  assert.equal(await new Response(inputs.video).text(), 'track');
-  assert.equal(await new Response(inputs.audio).text(), 'track');
-  await assert.rejects(dashInputs(async () => partial('a', '0-0/*')), /轨道大小/);
 });
