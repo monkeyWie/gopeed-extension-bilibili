@@ -58,6 +58,7 @@ function setup(options = {}) {
       return {
         title: options.title ?? '测试',
         pic: options.pic,
+        ugc_season: options.season,
         pages: Array.from({ length: options.parts || 1 }, (_, i) => ({ cid: i + 100, part: options.partTitles?.[i] })),
       };
     }
@@ -888,4 +889,18 @@ test('DASH byte estimates follow quality, HDR and audio without fetching again',
   assert.equal(preview(file,{dynamicRange:'hdr'}).size,2100000);
   assert.equal(preview(file,{audioOnly:true}).size,100000);
   assert.equal(h.calls.filter(c=>c.kind==='playurl').length,1);
+});
+
+test('browser part links offer the full picker, native URLs keep the part', async () => {
+  const h = setup({ parts: 3 });
+  assert.equal((await h.resolve('?p=2', 'video')).files.length, 3);
+  assert.equal((await h.resolve('?p=2')).files.length, 1);
+});
+test('web collections use the individual episode identifiers', async () => {
+  const episodes = [{ cid: 100, bvid, title: '一' }, { cid: 200, bvid: 'BV1ArU5zHEqA', title: '二' }];
+  const h = setup({ season: { title: '合集', sections: [{ episodes }] } });
+  const result = await h.resolve('', 'card');
+  assert.equal(result.name, '合集');
+  assert.deepEqual(Array.from(result.files, file => file.req.labels.bvid), episodes.map(e => e.bvid));
+  assert.match(result.files[1].name, /BV1ArU5zHEqA.二/);
 });

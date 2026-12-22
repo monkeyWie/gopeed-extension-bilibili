@@ -13,6 +13,7 @@
     "anchors": [
       {
         "id": "video",
+        "mode": "options",
         "urls": ["*://*.bilibili.com/video/*", "*://b23.tv/*"],
         "mounts": [
           { "selector": ":is(#arc_toolbar_report, .video-toolbar-container) .video-toolbar-right", "placement": "left" },
@@ -25,6 +26,7 @@
       },
       {
         "id": "card",
+        "mode": "options",
         "urls": ["https://www.bilibili.com/"],
         "mounts": [
           { "selector": ".bili-video-card__image", "placement": "top-left", "all": true, "showOn": "hover" }

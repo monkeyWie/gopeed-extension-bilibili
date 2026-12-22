@@ -70,3 +70,7 @@
 
 - [bili-api](https://github.com/renmu123/biliAPI)
 - [Gopeed 扩展开发文档](https://docs.gopeed.com/zh/dev-extension.html)
+
+### 浏览器站点增强
+
+视频页和首页卡片都支持网页下载。单视频在按钮旁选择清晰度、仅下载音频或附带弹幕。分 P 视频与包含多个可识别视频的 UGC 合集打开文件树。网页入口会展开全部分 P，粘贴到 App 的链接仍按原有 p 参数处理。

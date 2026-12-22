@@ -89,15 +89,29 @@ gopeed.events.onResolve(async (ctx) => {
   const video = createVideo(header);
   const info = await video.info(videoId);
 
+  const browserPreview = !!ctx.req.browser?.anchor;
+  // A web click on a part still lets the user select other parts. Native URLs
+  // retain their explicit ?p= range. UGC collections can span multiple BVIDs.
+  const season = browserPreview && (info.ugc_season || info.ugcSeason);
+  const episodes = new Map();
+  for (const section of season?.sections || []) {
+    for (const episode of section.episodes || []) {
+      const cid = episode.cid || episode.page?.cid;
+      const bv = episode.bvid || episode.arc?.bvid || (episode.aid && enc(BigInt(episode.aid)));
+      if (bv && cid) episodes.set(String(cid), { cid, bvid: bv, title: episode.title || episode.arc?.title, pic: episode.arc?.pic });
+    }
+  }
+  const collection = episodes.size > 1 && info.pages.length === 1 && episodes.has(String(info.pages[0].cid));
+  const pages = collection ? Array.from(episodes.values()) : info.pages;
   // 判断是否为分P视频
-  const isMultiPart = info.pages.length > 1;
+  const isMultiPart = pages.length > 1;
   // 组装出要下载的视频P数
   let parts = [0];
   if (isMultiPart) {
     // 获取分P参数，如果没有则默认下载所有分P
-    const p = url.searchParams.get('p');
+    const p = browserPreview ? null : url.searchParams.get('p');
     if (!p) {
-      parts = Array.from({ length: info.pages.length }, (_, i) => i);
+      parts = Array.from({ length: pages.length }, (_, i) => i);
     } else {
       // 如果是指定分p范围，格式为[start]-[end]，例如：?p=1-3 or ?p=1- or ?p=-3
       const arr = p.split('-');
@@ -117,15 +131,15 @@ gopeed.events.onResolve(async (ctx) => {
   }
 
   const files = [];
-  const browserPreview = !!ctx.req.browser?.anchor;
   const batchQualities = new Map();
   let hasHDR = false;
   try {
     for (const p of parts) {
+      const page = pages[p];
       const labels = {
         [gopeed.info.identity]: '1',
-        bvid: videoId.bvid,
-        cid: info.pages[p].cid,
+        bvid: collection ? page.bvid : videoId.bvid,
+        cid: page.cid,
         p,
         type: 'merged',
         quality: gopeed.settings.quality,
@@ -136,7 +150,7 @@ gopeed.events.onResolve(async (ctx) => {
       labels.selectedQuality = tracks.quality;
       labels.resolution = tracks.resolution;
       const fileName = (resolution) =>
-        videoFilename(filenameId, info.title, resolution, isMultiPart ? p + 1 : undefined);
+        videoFilename(collection ? page.bvid : filenameId, page.title || info.title, resolution, isMultiPart ? p + 1 : undefined);
       const hdr = tracks.qualities.find((choice) => choice.value === HDR);
       if (hdr) hasHDR = true;
       const qualities = tracks.qualities
@@ -171,7 +185,7 @@ gopeed.events.onResolve(async (ctx) => {
         // Remuxing changes container overhead even when both input lengths are known.
         return { size, sizeEstimated: size > 0 };
       };
-      const cover = info.pages[p].first_frame || info.pic;
+      const cover = page.first_frame || page.pic || info.pic;
       files.push({
         key: `video-${labels.cid}`,
         name: fileName(tracks.resolution + (tracks.quality === HDR ? '.HDR' : '')),
@@ -222,7 +236,7 @@ gopeed.events.onResolve(async (ctx) => {
   options.push({ name: 'danmaku', title: '下载弹幕', type: 'boolean', value: false });
   const byKey = new Map(files.map((file) => [file.key, file]));
   ctx.res = {
-    ...(files.length > 1 ? { name: info.title } : {}),
+    ...(files.length > 1 ? { name: (collection && season.title) || info.title } : {}),
     options,
     range: false,
     files,
@@ -237,7 +251,7 @@ gopeed.events.onResolve(async (ctx) => {
           const { cid, p } = file.req.labels;
           next.push({
             key: `danmaku-${cid}`,
-            name: videoFilename(filenameId, info.title, null, isMultiPart ? Number(p) + 1 : undefined, '.xml'),
+            name: videoFilename(collection ? pages[p].bvid : filenameId, pages[p].title || info.title, null, isMultiPart ? Number(p) + 1 : undefined, '.xml'),
             req: { url: danmakuURL(cid) },
           });
         }
