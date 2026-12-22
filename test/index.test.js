@@ -134,6 +134,7 @@ function setup(options = {}) {
   if (options.noRuntime) delete gopeed.runtime;
   if (options.legacyHost) delete gopeed.host;
   vm.runInNewContext(script, {
+    manifest: JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url))),
     Video: options.realSDK ? RealVideo : Video,
     enc,
     gopeed,
@@ -916,4 +917,39 @@ test('web collections use the individual episode identifiers', async () => {
   assert.equal(result.name, '合集');
   assert.deepEqual(Array.from(result.files, file => file.req.labels.bvid), episodes.map(e => e.bvid));
   assert.match(result.files[1].name, /BV1ArU5zHEqA.二/);
+});
+
+test('collection picker defers DASH requests until selected episodes start', async () => {
+  const episodes = Array.from({ length: 504 }, (_, i) => ({ cid: i + 100, bvid: 'BV' + String(i).padStart(10, '0'), title: '视频' + i }));
+  const h = setup({ season: { title: '合集', sections: [{ episodes }] } });
+  const res = await h.resolve('', 'collection');
+  assert.equal(res.files.length, 504);
+  assert.equal(h.calls.length, 1);
+  const file = res.files[502];
+  assert.equal(file.req.url, 'https://www.bilibili.com/video/BV0000000502/');
+  assert.equal(file.req.labels.cid, 602);
+  assert.match(file.onOptionsChange({ options: { audioOnly: true } }).name, /\.m4a$/);
+  const updated = res.onOptionsChange({ res, options: { danmaku: true } });
+  assert.equal(updated.files.length, 1008);
+  assert.match(updated.files[1005].req.url, /oid=602$/);
+  assert.equal(h.calls.length, 1);
+  file.req.extension.options.preferredQuality = 64;
+  await h.handlers.onStart({ task: h.task(file) });
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1].args.bvid, episodes[502].bvid);
+  assert.equal(h.calls[1].args.cid, 602);
+  await h.blobs.get(file.req.url).open();
+  assert.equal(h.merges[0].video.url, 'https://cdn/video64');
+});
+
+test('collection row resolves only a verified member and fails closed on stale data', async () => {
+  const episodes = [{ cid: 100, bvid }, { cid: 201, bvid: 'BV1ArU5zHEqA' }];
+  const h = setup({ season: { sections: [{ episodes }] } });
+  const res = await h.resolve('', 'episode', undefined, { bvid: episodes[1].bvid });
+  assert.equal(res.files.length, 1);
+  assert.equal(res.files[0].req.labels.cid, 201);
+  assert.equal(res.files[0].req.url, 'https://www.bilibili.com/video/BV1ArU5zHEqA/');
+  assert.equal(h.calls.filter(c => c.kind === 'playurl').length, 1);
+  await assert.rejects(h.resolve('', 'episode', undefined, { bvid: 'unknown' }), /找不到所选合集视频/);
+  await assert.rejects(setup().resolve('', 'collection'), /未获取到合集/);
 });

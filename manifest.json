@@ -48,6 +48,32 @@
         "tooltip": "下载此分 P",
         "style": "width: 24px; height: 24px; padding: 0; border: none; box-shadow: none; background-color: transparent; color: #00aeec; --icon-color: currentColor; --icon-size: 17px;",
         "cookies": true
+      },
+      {
+        "id": "collection",
+        "mode": "picker",
+        "urls": ["*://www.bilibili.com/video/*"],
+        "mounts": [
+          { "selector": ".video-pod__header .header-bottom > .right:has(.subscribe-btn)", "placement": "beforebegin" },
+          { "selector": ".video-pod__header:has(a[href*='collectiondetail']) .header-bottom > .right", "placement": "beforebegin" }
+        ],
+        "title": "下载合集",
+        "tooltip": "选择要下载的合集视频",
+        "style": "height: 26px; padding: 0 3px; gap: 4px; border-radius: 4px; background-color: transparent; color: #00aeec; border: none; box-shadow: none; font-size: 12px; font-weight: 400; --icon-color: currentColor; --icon-size: 16px;",
+        "cookies": true
+      },
+      {
+        "id": "episode",
+        "mode": "options",
+        "urls": ["*://www.bilibili.com/video/*"],
+        "mounts": [
+          { "selector": ".video-pod__list.section .video-pod__item[data-key^='BV'] > .single-p > .simple-base-item", "placement": "beforeend", "all": true, "showOn": "hover" }
+        ],
+        "extract": { "bvid": { "closest": ".video-pod__item", "attribute": "data-key", "required": true } },
+        "labels": { "bvid": "{{bvid}}" },
+        "tooltip": "下载此视频",
+        "style": "width: 24px; height: 24px; padding: 0; border: none; box-shadow: none; background-color: transparent; color: #00aeec; --icon-color: currentColor; --icon-size: 17px;",
+        "cookies": true
       }
     ]
   },

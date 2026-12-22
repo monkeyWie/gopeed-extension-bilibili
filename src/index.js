@@ -1,5 +1,6 @@
 /* eslint-env es6 */
 import { Video } from '@renmu/bili-api';
+import manifest from '../manifest.json';
 import { enc } from './av2bv.js';
 
 const HDR = 125;
@@ -101,13 +102,21 @@ gopeed.events.onResolve(async (ctx) => {
       if (bv && cid) episodes.set(String(cid), { cid, bvid: bv, title: episode.title || episode.arc?.title, pic: episode.arc?.pic });
     }
   }
-  const collection = episodes.size > 1 && info.pages.length === 1 && episodes.has(String(info.pages[0].cid));
+  const action = ctx.req.browser?.anchor?.id;
+  const explicitCollection = action === 'collection' || action === 'episode';
+  const collection = episodes.size > 0 && (explicitCollection || (episodes.size > 1 && info.pages.length === 1 &&
+    episodes.has(String(info.pages[0].cid))));
+  if (explicitCollection && !collection) throw new MessageError('未获取到合集，请刷新页面后重试。');
   const pages = collection ? Array.from(episodes.values()) : info.pages;
   // 判断是否为分P视频
   const isMultiPart = pages.length > 1;
   // 组装出要下载的视频P数
   let parts = [0];
-  if (ctx.req.browser?.anchor?.id === 'part') {
+  if (action === 'episode') {
+    const index = pages.findIndex(page => page.bvid === ctx.req.labels?.bvid);
+    if (index < 0) throw new MessageError('找不到所选合集视频，请刷新页面后重试。');
+    parts = [index];
+  } else if (action === 'part') {
     const cid = ctx.req.labels?.cid;
     const index = pages.findIndex(page => String(page.cid) === cid);
     if (collection || index < 0) throw new MessageError('找不到所选分 P，请刷新页面后重试。');
@@ -135,6 +144,18 @@ gopeed.events.onResolve(async (ctx) => {
     }
   }
 
+  // A season may have hundreds of videos. Fetch DASH only for individual downloads.
+  const deferred = collection && action !== 'episode';
+  const preference = deferred && {
+    ...qualityField(
+      manifest.settings.find((field) => field.name === 'quality').options.map(({ label, value }) => ({
+        label: '优先 ' + label,
+        value,
+      }))
+    ),
+    name: 'preferredQuality',
+    title: '优先画质',
+  };
   const files = [];
   const batchQualities = new Map();
   let hasHDR = false;
@@ -149,6 +170,29 @@ gopeed.events.onResolve(async (ctx) => {
         type: 'merged',
         quality: gopeed.settings.quality,
       };
+      const pageURL = collection ? `https://www.bilibili.com/video/${page.bvid}/` : ctx.req.url;
+      if (deferred) {
+        const preferredQuality = gopeed.settings.quality;
+        const name = audio => videoFilename(page.bvid, page.title || info.title, null, p + 1, audio ? '.m4a' : '.mp4');
+        const options = [{ ...audioOnlyField(), value: false }, { ...preference, value: preferredQuality }];
+        files.push({
+          key: `video-${page.cid}`,
+          name: name(false),
+          ...(page.pic ? { thumbnail: page.pic.replace(/^http:/, 'https:') } : {}),
+          options,
+          onOptionsChange({ options: values }) {
+            return { name: name(values.audioOnly), options: values.audioOnly ? options.slice(0, 1) : options };
+          },
+          req: {
+            url: pageURL,
+            rawUrl: pageURL,
+            labels,
+            ...(header ? { extra: { header } } : {}),
+            extension: { options: { audioOnly: false, preferredQuality } },
+          },
+        });
+        continue;
+      }
       // Resolve the actual track before naming; a requested quality may fall back.
       // Reuse the SDK client within this preview so it fetches signing metadata only once.
       const tracks = await mediaTracks(labels, { api: video, header, includeChoices: true });
@@ -219,8 +263,8 @@ gopeed.events.onResolve(async (ctx) => {
         },
         req: {
           // Native clients can open the default blob directly. Browser previews defer it until onStart.
-          url: browserPreview ? ctx.req.url : await createMergedURL(labels, { header }),
-          rawUrl: ctx.req.url,
+          url: browserPreview ? pageURL : await createMergedURL(labels, { header }),
+          rawUrl: pageURL,
           labels,
           ...(header ? { extra: { header } } : {}),
           extension: { options: defaults },
@@ -235,6 +279,7 @@ gopeed.events.onResolve(async (ctx) => {
   }
 
   const batch = [audioOnlyField()];
+  if (deferred) batch.push(preference);
   if (hasHDR) batch.push(rangeField({ standard: batchQualities.size > 0 }));
   if (batchQualities.size) batch.push(qualityField([...batchQualities.values()].sort((a, b) => b.value - a.value)));
   const options = files.length > 1 ? batch : [];
@@ -642,7 +687,8 @@ async function refreshMergedURL(task) {
   const quality = audioOnly ? undefined : options.dynamicRange === 'hdr' ? HDR : options.quality;
   if (quality != null && !Number.isInteger(quality)) throw new MessageError('所选画质无效，请重新解析视频。');
   // Validate against the current DASH tracks instead of storing a second option list in labels.
-  const tracks = await mediaTracks(req.labels, { header: videoHeaders(req), selection: quality, audioOnly });
+  const labels = options.preferredQuality != null ? { ...req.labels, quality: options.preferredQuality } : req.labels;
+  const tracks = await mediaTracks(labels, { header: videoHeaders(req), selection: quality, audioOnly });
   if (quality != null && quality != req.labels.selectedQuality) {
     await req.putLabel('selectedQuality', String(tracks.quality));
     await req.putLabel('resolution', tracks.resolution);
