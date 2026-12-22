@@ -145,9 +145,10 @@ function setup(options = {}) {
     clearTimeout,
     fetch: options.fetch,
   });
-  const resolve = async (suffix = '', anchorId, header) => {
+  const resolve = async (suffix = '', anchorId, header, labels) => {
     const ctx = {
       req: {
+        labels,
         browser: { anchor: anchorId ? { id: anchorId } : undefined },
         extra: { header },
         url: `https://www.bilibili.com/video/${bvid}${suffix}`,
@@ -174,6 +175,18 @@ function setup(options = {}) {
   }
   return { handlers, blobs, revoked, merges, calls, gopeed, resolve, task, clients: () => clients };
 }
+
+test('a part button resolves only its CID and never falls back to all parts', async () => {
+  const h = setup({ parts: 3 });
+  const res = await h.resolve('?p=1', 'part', undefined, { cid: '101' });
+  assert.equal(res.files.length, 1);
+  assert.equal(res.files[0].req.labels.cid, 101);
+  assert.match(res.files[0].name, /\(P2\)/);
+  for (const cid of [undefined, '999', '101x']) {
+    await assert.rejects(h.resolve('', 'part', undefined, { cid }), /找不到所选分 P/);
+  }
+  assert.equal((await h.resolve('?p=1', 'video', undefined, { cid: '101' })).files.length, 3);
+});
 
 test('browser preview reports distinct qualities per part and defers merging to the selected task', async () => {
   const h = setup({

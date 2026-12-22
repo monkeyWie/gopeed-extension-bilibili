@@ -90,7 +90,7 @@ gopeed.events.onResolve(async (ctx) => {
   const info = await video.info(videoId);
 
   const browserPreview = !!ctx.req.browser?.anchor;
-  // A web click on a part still lets the user select other parts. Native URLs
+  // The toolbar lists all parts, while a row targets its own CID. Native URLs
   // retain their explicit ?p= range. UGC collections can span multiple BVIDs.
   const season = browserPreview && (info.ugc_season || info.ugcSeason);
   const episodes = new Map();
@@ -107,7 +107,12 @@ gopeed.events.onResolve(async (ctx) => {
   const isMultiPart = pages.length > 1;
   // 组装出要下载的视频P数
   let parts = [0];
-  if (isMultiPart) {
+  if (ctx.req.browser?.anchor?.id === 'part') {
+    const cid = ctx.req.labels?.cid;
+    const index = pages.findIndex(page => String(page.cid) === cid);
+    if (collection || index < 0) throw new MessageError('找不到所选分 P，请刷新页面后重试。');
+    parts = [index];
+  } else if (isMultiPart) {
     // 获取分P参数，如果没有则默认下载所有分P
     const p = browserPreview ? null : url.searchParams.get('p');
     if (!p) {
