@@ -6,9 +6,28 @@ import { test } from 'node:test';
 import { enc } from '../src/av2bv.js';
 import { Video as SDKVideo } from '@renmu/bili-api';
 
+test('the Bilibili button is independent of resolver matching', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
+  const [button, card] = manifest.browser.anchors;
+  assert.equal(card.mounts[0].showOn, 'hover');
+  assert.equal(card.mounts[0].all, true);
+  assert.equal(card.tooltip, '下载视频');
+  assert.match(card.style, /--icon-color: #fff/);
+  assert.match(button.style, /--icon-color: currentColor/);
+  assert.equal(card.source.attribute, 'href');
+  assert.equal(button.mounts[0].showOn, undefined);
+  assert.equal(button.id, 'video');
+  assert.equal(button.cookies, true);
+  assert.match(button.style, /background-color: transparent/);
+  assert.ok(button.urls.includes('*://*.bilibili.com/video/*'));
+  assert.ok(manifest.scripts.every(script => !('anchors' in script)));
+  assert.ok(manifest.scripts.find(script => script.event === 'onResolve').match.urls.includes('*://*.bilibili.com/video/*'));
+});
+
 const script = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8').replace(/^import .*;\n/gm, '');
 const bvid = 'BV1BJ4m1e7g8';
 class MessageError extends Error {}
+const qualityField = (data) => data.options.find((field) => field.name === 'quality');
 
 function setup(options = {}) {
   const handlers = {},
@@ -17,6 +36,7 @@ function setup(options = {}) {
     merges = [],
     calls = [];
   let serial = 0;
+  let clients = 0;
   const dash = options.dash || {
     video: [
       { id: 64, baseUrl: 'https://cdn/video64' },
@@ -29,6 +49,7 @@ function setup(options = {}) {
   };
   class Video {
     constructor(config) {
+      clients++;
       this.config = config;
       this.request = { defaults: { headers: { 'User-Agent': 'SDK-UA' } } };
     }
@@ -36,7 +57,9 @@ function setup(options = {}) {
       calls.push({ kind: 'info', id });
       return {
         title: options.title ?? '测试',
-        pages: Array.from({ length: options.parts || 1 }, (_, i) => ({ cid: i + 100 })),
+        pic: options.pic,
+        ugc_season: options.season,
+        pages: Array.from({ length: options.parts || 1 }, (_, i) => ({ cid: i + 100, part: options.partTitles?.[i] })),
       };
     }
     async playurl(args) {
@@ -111,19 +134,27 @@ function setup(options = {}) {
   if (options.noRuntime) delete gopeed.runtime;
   if (options.legacyHost) delete gopeed.host;
   vm.runInNewContext(script, {
+    manifest: JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url))),
     Video: options.realSDK ? RealVideo : Video,
     enc,
     gopeed,
     URL,
-    TextEncoder,
+    TextEncoder, TextDecoder, ReadableStream,
     MessageError,
     AbortController,
     setTimeout,
     clearTimeout,
     fetch: options.fetch,
   });
-  const resolve = async (suffix = '') => {
-    const ctx = { req: { url: `https://www.bilibili.com/video/${bvid}${suffix}` } };
+  const resolve = async (suffix = '', anchorId, header, labels) => {
+    const ctx = {
+      req: {
+        labels,
+        browser: { anchor: anchorId ? { id: anchorId } : undefined },
+        extra: { header },
+        url: `https://www.bilibili.com/video/${bvid}${suffix}`,
+      },
+    };
     await handlers.onResolve(ctx);
     return ctx.res;
   };
@@ -143,8 +174,187 @@ function setup(options = {}) {
       },
     };
   }
-  return { handlers, blobs, revoked, merges, calls, gopeed, resolve, task };
+  return { handlers, blobs, revoked, merges, calls, gopeed, resolve, task, clients: () => clients };
 }
+
+test('a part button resolves only its CID and never falls back to all parts', async () => {
+  const h = setup({ parts: 3 });
+  const res = await h.resolve('?p=1', 'part', undefined, { cid: '101' });
+  assert.equal(res.files.length, 1);
+  assert.equal(res.files[0].req.labels.cid, 101);
+  assert.match(res.files[0].name, /\(P2\)/);
+  for (const cid of [undefined, '999', '101x']) {
+    await assert.rejects(h.resolve('', 'part', undefined, { cid }), /找不到所选分 P/);
+  }
+  assert.equal((await h.resolve('?p=1', 'video', undefined, { cid: '101' })).files.length, 3);
+});
+
+test('browser preview reports distinct qualities per part and defers merging to the selected task', async () => {
+  const h = setup({
+    parts: 2,
+    pic: 'http://example.org/cover.jpg',
+    partTitles: [' 课程简介 ', '第一讲'],
+    dashByCid: {
+      101: {
+        video: [
+          { id: 32, baseUrl: 'https://cdn/480' },
+          { id: 32, baseUrl: 'https://cdn/another-codec' },
+        ],
+        audio: [{ id: 30216, baseUrl: 'https://cdn/audio' }],
+      },
+    },
+  });
+  const res = await h.resolve('', 'video');
+  assert.equal(h.clients(), 1);
+  const values = (field) => Array.from(field.options, (option) => option.value);
+  assert.deepEqual(values(qualityField(res)), [80, 64, 32]);
+  const [first, second] = res.files;
+  assert.deepEqual(values(qualityField(first)), [80, 64]);
+  assert.deepEqual(values(qualityField(second)), [32]);
+  assert.ok(res.files.every((file) => !Object.hasOwn(file, 'title')));
+  assert.equal(first.name, `${bvid}.测试(P1).1080p.mp4`);
+  assert.equal(second.name, `${bvid}.测试(P2).480p.mp4`);
+  assert.equal(first.thumbnail, 'https://example.org/cover.jpg');
+  assert.equal(preview(first, { quality: 64 }).name, `${bvid}.测试(P1).720p.mp4`);
+  assert.equal(first.req.extension.options.quality, 80);
+  assert.equal(second.req.extension.options.quality, 32);
+  assert.equal(first.req.url, first.req.rawUrl);
+  assert.equal(h.blobs.size, 0);
+  first.req.extension.options.quality = 64;
+  await h.handlers.onStart({ task: h.task(first) });
+  assert.equal(first.req.labels.resolution, '720p');
+  assert.equal(h.blobs.size, 1);
+  assert.equal(h.revoked.length, 0);
+  await h.blobs.get(first.req.url).open();
+  assert.equal(h.merges[0].video.url, 'https://cdn/video64');
+  assert.equal(h.gopeed.settings.quality, 80);
+});
+
+test('HDR is offered only for usable tracks, selects the exact profile and cannot fall back silently', async () => {
+  const dash = {
+    video: [
+      { id: 125, width: 3840, height: 2160, baseUrl: 'https://cdn/hdr' },
+      { id: 64, baseUrl: 'https://cdn/720' },
+    ],
+    audio: [{ id: 30280, baseUrl: 'https://cdn/audio' }],
+  };
+  const h = setup({ parts: 2, dashByCid: { 100: dash } });
+  const res = await h.resolve('', 'video');
+  const [first, second] = res.files;
+  assert.deepEqual(
+    Array.from(res.options, (f) => f.name),
+    ['audioOnly', 'dynamicRange', 'quality','danmaku']
+  );
+  assert.deepEqual(
+    Array.from(second.options, (f) => f.name),
+    ['audioOnly', 'quality']
+  );
+  assert.equal(h.calls.find((c) => c.kind === 'playurl').args.fnval & 64, 64);
+  assert.equal(first.req.extension.options.dynamicRange, 'standard');
+  assert.equal(first.req.extension.options.quality, 64);
+  assert.deepEqual(
+    Array.from(qualityField(first).options, (o) => o.value),
+    [64]
+  );
+  assert.deepEqual(
+    { ...first.options[1].options[1] },
+    { value: 'hdr', label: 'HDR 4K' }
+  );
+  assert.match(preview(first, { dynamicRange: 'hdr' }).name, /4k.HDR.mp4$/);
+  first.req.extension.options = { audioOnly: false, dynamicRange: 'hdr' };
+  const task = h.task(first);
+  await h.handlers.onStart({ task });
+  assert.equal(h.calls.at(-1).args.qn, 125);
+  await h.blobs.get(first.req.url).open();
+  assert.equal(h.merges[0].video.url, 'https://cdn/hdr');
+  dash.video.shift();
+  await assert.rejects(h.handlers.onStart({ task }), /已不可用/);
+});
+
+test('an advertised HDR profile with no playable URL stays out of the row and batch options', async () => {
+  const h = setup({
+    parts: 2,
+    settings: { hdr: true },
+    playurlResult: {
+      accept_quality: [125, 80],
+      support_formats: [{ quality: 125, new_description: 'HDR' }],
+      dash: {
+        video: [
+          { id: 125, baseUrl: '' },
+          { id: 80, baseUrl: 'https://cdn/video' },
+        ],
+        audio: [{ id: 30280, baseUrl: 'https://cdn/audio' }],
+      },
+    },
+  });
+  const res = await h.resolve('', 'video');
+  for (const row of [res, ...res.files]) {
+    assert.deepEqual(
+      Array.from(row.options, (field) => field.name),
+      row===res?['audioOnly','quality','danmaku']:['audioOnly', 'quality']
+    );
+    assert.deepEqual(
+      Array.from(qualityField(row).options, (option) => option.value),
+      [80]
+    );
+  }
+});
+
+test('only audio streams M4A without video or credentials, including on CDN retry', async () => {
+  const calls = [];
+  const dash = {
+    video: [{ id: 80, baseUrl: 'https://cdn/video' }],
+    audio: [{ id: 30280, baseUrl: 'https://cdn/audio', backupUrl: ['https://backup/audio'] }],
+  };
+  const h = setup({
+    dash,
+    title: '很长'.repeat(60),
+    fetch: async (url, options) => {
+      calls.push({ url, headers: options.headers });
+      return { ok: true, body: 'audio bytes' };
+    },
+  });
+  const {
+    files: [file],
+  } = await h.resolve('', 'video', { 'User-Agent': 'Browser', Cookie: 'browser-only' });
+  assert.equal(file.options[0].type, 'boolean');
+  assert.equal(file.options[0].value, false);
+  assert.equal(file.req.extension.options.audioOnly, false);
+  const audio = preview(file, { audioOnly: true });
+  assert.deepEqual(Array.from(audio.options, (field) => field.name), ['audioOnly']);
+  assert.match(audio.name, /\.m4a$/);
+  assert.ok(Buffer.byteLength(audio.name) <= 100);
+  file.req.extension.options = { audioOnly: true };
+  const task = h.task(file);
+  dash.video = [];
+  await h.handlers.onStart({ task });
+  const blob = h.blobs.get(file.req.url);
+  assert.equal(blob.config.contentType, 'audio/mp4');
+  assert.equal(await blob.open(), 'audio bytes');
+  assert.equal(calls[0].headers.Cookie, undefined);
+  assert.equal(calls[0].headers['User-Agent'], 'Browser');
+  await h.handlers.onError({ task });
+  await h.blobs.get(file.req.url).open();
+  assert.deepEqual(
+    calls.map((c) => c.url),
+    ['https://cdn/audio', 'https://backup/audio']
+  );
+  assert.equal(h.merges.length, 0);
+  dash.audio = [];
+  await assert.rejects(h.handlers.onStart({ task }), /音频轨道已不可用/);
+});
+
+test('browser selections cannot silently switch to an unavailable quality', async () => {
+  const h = setup();
+  const res = await h.resolve('', 'video');
+  assert.equal(res.options[0].name,'danmaku');
+  const [file] = res.files;
+  for (const quality of [32, '64']) {
+    file.req.extension.options.quality = quality;
+    await assert.rejects(h.handlers.onStart({ task: h.task(file) }), /所选画质无效/);
+  }
+  assert.equal(h.blobs.size, 0);
+});
 
 test('one lazy merged MP4 per part; unknown size and no output ranges', async () => {
   const h = setup({ parts: 3 });
@@ -171,6 +381,55 @@ test('one lazy merged MP4 per part; unknown size and no output ranges', async ()
     h.calls.filter((c) => c.kind === 'playurl').map((c) => c.args.cid),
     [101, 102, 101, 102]
   );
+});
+
+test('DASH streams make one full request per track, lazily and without browser credentials', async () => {
+  const requests = [];
+  const h = setup({
+    fetch: async (url, init) => {
+      const body = new ReadableStream();
+      requests.push({ url, ...init, body });
+      return { status: 200, body };
+    },
+  });
+  h.gopeed.runtime.ffmpeg.supportsInputFactory = true;
+  const res = await h.resolve('', 'video', { Cookie: 'browser-only', 'User-Agent': 'Browser' });
+  await h.handlers.onStart({ task: h.task(res.files[0]) });
+  const open = h.blobs.get(res.files[0].req.url).open;
+  await open();
+  assert.equal(requests.length, 0);
+  const { signal } = new AbortController();
+  const first = await h.merges[0].inputs({ signal });
+  assert.equal(first.video, requests[0].body);
+  assert.equal(first.audio, requests[1].body);
+  assert.deepEqual(requests.map(r => r.url), ['https://cdn/video80', 'https://cdn/audio80']);
+  for (const req of requests) {
+    assert.equal(req.signal, signal);
+    assert.equal(req.headers.Referer, `https://www.bilibili.com/video/${bvid}`);
+    assert.equal(req.headers['User-Agent'], 'Browser');
+    assert.equal(req.headers.Cookie, undefined);
+    assert.equal(req.headers.Range, undefined);
+  }
+  await open();
+  const second = await h.merges[1].inputs({ signal });
+  assert.notEqual(second.video, first.video);
+  assert.notEqual(second.audio, first.audio);
+});
+
+test('DASH rejects an unexpected partial response or failed input before merging', async () => {
+  for (const status of [206, 403]) {
+    let cancelled = false;
+    const h = setup({
+      fetch: async url => url.endsWith('video80')
+        ? { status, body: { cancel: () => { cancelled = true; } } }
+        : { status: 200, body: new ReadableStream() },
+    });
+    h.gopeed.runtime.ffmpeg.supportsInputFactory = true;
+    const res = await h.resolve();
+    await h.blobs.get(res.files[0].req.url).open();
+    await assert.rejects(h.merges[0].inputs({ signal: new AbortController().signal }), new RegExp('HTTP ' + status));
+    assert.ok(cancelled);
+  }
 });
 
 test('each Blob open refreshes URLs and creates a fresh merge with authenticated HTTP inputs', async () => {
@@ -573,4 +832,124 @@ test('invalid short links report MessageError instead of falling back to downloa
     assert.ok(requests <= 5);
     assert.equal(h.calls.length, 0);
   }
+});
+
+test('the native file tree receives the same choices and the selected quality reaches onStart', async () => {
+  const h = setup({ parts: 2 });
+  const res = await h.resolve();
+  const file = res.files[0];
+  assert.deepEqual(
+    Array.from(qualityField(res).options, (o) => o.value),
+    [80, 64]
+  );
+  assert.match(preview(file, { quality: 64 }).name, /720p.mp4$/);
+  file.req.extension.options.quality = 64;
+  await h.handlers.onStart({ task: h.task(file) });
+  await h.blobs.get(file.req.url).open();
+  assert.equal(h.merges[0].video.url, 'https://cdn/video64');
+});
+
+test('browser Cookie and UA override settings when resolving and refreshing, without exposing cookies to a CDN', async () => {
+  const h = setup({ realSDK: true });
+  const file = (await h.resolve('', 'video', { Cookie: 'demo=dummy', 'User-Agent': 'Example UA', Ignored: 'ignored' }))
+    .files[0];
+  assert.ok(!JSON.stringify(file.req.labels).includes('dummy'));
+  assert.equal(file.req.extra.header.Ignored, undefined);
+  await h.handlers.onStart({ task: h.task(file) });
+  await h.blobs.get(file.req.url).open();
+  const requests = h.calls.filter((c) => c.kind === 'playurl');
+  assert.equal(requests.length, 2);
+  for (const req of requests) {
+    assert.equal(req.userAgent, 'Example UA');
+    assert.equal(req.cookie, 'demo=dummy');
+  }
+  assert.equal(h.merges[0].video.headers.Cookie, undefined);
+  assert.equal(h.merges[0].audio.headers['User-Agent'], 'Example UA');
+});
+
+function preview(file, changes) {
+  const values = { ...file.req.extension.options, ...changes };
+  return file.onOptionsChange({ file: {...file, options: file.options.map(f => ({ ...f, value: values[f.name] }))}, options:values });
+}
+
+test('danmaku is opt-in, reversible and uses direct HTTP URLs', async () => {
+  const h = setup({parts:2});
+  const res = await h.resolve('', 'video');
+  assert.equal(res.options.find(f=>f.name==='danmaku').value,false);
+  const next = res.onOptionsChange({res,options:{danmaku:true}});
+  assert.equal(next.files.length,4);
+  assert.match(next.files[1].name,/\(P1\)\.xml$/);
+  assert.match(next.files[3].name,/\(P2\)\.xml$/);
+  assert.equal(res.onOptionsChange({res:next,options:{danmaku:false}}).files.length,2);
+  assert.equal(h.blobs.size,0);
+  for (const [index,cid] of [[1,100],[3,101]]) {
+    const req=next.files[index].req;
+    assert.deepEqual(Object.keys(req),['url']);
+    assert.equal(req.url,'https://api.bilibili.com/x/v1/dm/list.so?oid='+cid);
+  }
+  assert.equal(h.merges.length,0);
+});
+
+test('DASH byte estimates follow quality, HDR and audio without fetching again',async()=>{
+  const h=setup({playurlResult:{timelength:10000,dash:{
+    video:[{id:80,bandwidth:800000,baseUrl:'https://cdn/80'},{id:64,size:500000,baseUrl:'https://cdn/64'},{id:125,bandwidth:1600000,baseUrl:'https://cdn/125'}],
+    audio:[{id:30280,bandwidth:80000,baseUrl:'https://cdn/audio'}]
+  }}});
+  const res=await h.resolve('', 'video');
+  const [file]=res.files;
+  assert.equal(file.size,1100000);
+  assert.equal(file.sizeEstimated,true);
+  assert.equal(preview(file,{quality:64}).size,600000);
+  assert.equal(preview(file,{dynamicRange:'hdr'}).size,2100000);
+  assert.equal(preview(file,{audioOnly:true}).size,100000);
+  assert.equal(h.calls.filter(c=>c.kind==='playurl').length,1);
+});
+
+test('browser part links offer the full picker, native URLs keep the part', async () => {
+  const h = setup({ parts: 3 });
+  assert.equal((await h.resolve('?p=2', 'video')).files.length, 3);
+  assert.equal((await h.resolve('?p=2')).files.length, 1);
+});
+test('web collections use the individual episode identifiers', async () => {
+  const episodes = [{ cid: 100, bvid, title: '一' }, { cid: 200, bvid: 'BV1ArU5zHEqA', title: '二' }];
+  const h = setup({ season: { title: '合集', sections: [{ episodes }] } });
+  const result = await h.resolve('', 'card');
+  assert.equal(result.name, '合集');
+  assert.deepEqual(Array.from(result.files, file => file.req.labels.bvid), episodes.map(e => e.bvid));
+  assert.match(result.files[1].name, /BV1ArU5zHEqA.二/);
+});
+
+test('collection picker defers DASH requests until selected episodes start', async () => {
+  const episodes = Array.from({ length: 504 }, (_, i) => ({ cid: i + 100, bvid: 'BV' + String(i).padStart(10, '0'), title: '视频' + i }));
+  const h = setup({ season: { title: '合集', sections: [{ episodes }] } });
+  const res = await h.resolve('', 'collection');
+  assert.equal(res.files.length, 504);
+  assert.equal(h.calls.length, 1);
+  const file = res.files[502];
+  assert.equal(file.req.url, 'https://www.bilibili.com/video/BV0000000502/');
+  assert.equal(file.req.labels.cid, 602);
+  assert.match(file.onOptionsChange({ options: { audioOnly: true } }).name, /\.m4a$/);
+  const updated = res.onOptionsChange({ res, options: { danmaku: true } });
+  assert.equal(updated.files.length, 1008);
+  assert.match(updated.files[1005].req.url, /oid=602$/);
+  assert.equal(h.calls.length, 1);
+  file.req.extension.options.preferredQuality = 64;
+  await h.handlers.onStart({ task: h.task(file) });
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1].args.bvid, episodes[502].bvid);
+  assert.equal(h.calls[1].args.cid, 602);
+  await h.blobs.get(file.req.url).open();
+  assert.equal(h.merges[0].video.url, 'https://cdn/video64');
+});
+
+test('collection row resolves only a verified member and fails closed on stale data', async () => {
+  const episodes = [{ cid: 100, bvid }, { cid: 201, bvid: 'BV1ArU5zHEqA' }];
+  const h = setup({ season: { sections: [{ episodes }] } });
+  const res = await h.resolve('', 'episode', undefined, { bvid: episodes[1].bvid });
+  assert.equal(res.files.length, 1);
+  assert.equal(res.files[0].req.labels.cid, 201);
+  assert.equal(res.files[0].req.url, 'https://www.bilibili.com/video/BV1ArU5zHEqA/');
+  assert.equal(h.calls.filter(c => c.kind === 'playurl').length, 1);
+  await assert.rejects(h.resolve('', 'episode', undefined, { bvid: 'unknown' }), /找不到所选合集视频/);
+  await assert.rejects(setup().resolve('', 'collection'), /未获取到合集/);
 });
