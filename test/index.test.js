@@ -953,3 +953,87 @@ test('collection row resolves only a verified member and fails closed on stale d
   await assert.rejects(h.resolve('', 'episode', undefined, { bvid: 'unknown' }), /找不到所选合集视频/);
   await assert.rejects(setup().resolve('', 'collection'), /未获取到合集/);
 });
+
+test('a season share includes every part of both videos without resolving their streams', async () => {
+  const second = 'BV1ArU5zHEqA';
+  const makeEpisode = (id, first, count) => ({
+    bvid: id,
+    cid: first,
+    title: '视频' + id,
+    pages: Array.from({ length: count }, (_, i) => ({ page: i + 1, cid: first + i, part: '章节' + (i + 1) })),
+  });
+  const episodes = [makeEpisode(bvid, 100, 200), makeEpisode(second, 500, 14)];
+  const h = setup({
+    parts: 200,
+    season: { title: '合集', sections: [{ episodes }] },
+    fetch: async () => ({
+      status: 302,
+      headers: new Headers({ location: `https://m.bilibili.com/video/${bvid}?share_from=season` }),
+    }),
+  });
+  const ctx = { req: { url: 'https://b23.tv/example' } };
+  await h.handlers.onResolve(ctx);
+  const res = ctx.res;
+  assert.equal(res.name, '合集');
+  assert.equal(res.files.length, 214);
+  assert.equal(new Set(res.files.map((f) => f.key)).size, 214);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.blobs.size, 0);
+  assert.equal(res.files[199].req.labels.cid, 299);
+  const last = res.files[213];
+  assert.equal(last.req.labels.bvid, second);
+  assert.equal(last.req.labels.cid, 513);
+  assert.equal(last.req.rawUrl, `https://www.bilibili.com/video/${second}/?p=14`);
+  assert.match(last.name, /章节14\(P14\)\.mp4$/);
+  const withComments = res.onOptionsChange({ res, options: { danmaku: true } });
+  assert.equal(withComments.files.length, 428);
+  assert.match(withComments.files[427].name, /章节14\(P14\)\.xml$/);
+  assert.match(withComments.files[427].req.url, /oid=513$/);
+  assert.equal(h.calls.length, 1);
+  await h.handlers.onStart({ task: h.task(last) });
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1].args.bvid, second);
+  assert.equal(h.calls[1].args.cid, 513);
+  const picker = await h.resolve('', 'collection');
+  assert.equal(picker.files.length, 214);
+  const firstVideo = await h.resolve('', 'episode', undefined, { bvid });
+  assert.equal(firstVideo.files.length, 200);
+  assert.ok(firstVideo.files.every((file) => file.req.labels.bvid === bvid));
+  assert.equal(h.calls.at(-1).kind, 'info');
+  const part = await h.resolve('?share_from=season&p=2');
+  assert.equal(part.files.length, 1);
+  assert.equal(part.files[0].req.labels.cid, 101);
+  assert.ok(qualityField(part.files[0]));
+});
+
+test('large part selections defer track lookup while a small range keeps exact quality options', async () => {
+  const h = setup({ parts: 200 });
+  const result = await h.resolve();
+  assert.equal(result.files.length, 200);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.blobs.size, 0);
+  const last = result.files[199];
+  assert.equal(last.req.labels.bvid, bvid);
+  assert.equal(last.req.labels.cid, 299);
+  assert.equal(last.req.rawUrl, `https://www.bilibili.com/video/${bvid}/?p=200`);
+  assert.match(preview(last, { audioOnly: true }).name, /\(P200\)\.m4a$/);
+  const small = await h.resolve('?p=198-199');
+  assert.equal(small.files.length, 2);
+  assert.ok(qualityField(small.files[0]));
+  assert.deepEqual(
+    h.calls.filter((c) => c.kind === 'playurl').map((c) => c.args.cid),
+    [297, 298]
+  );
+});
+
+test('the preview limit counts only requested parts, including a range past the last part', async () => {
+  const h = setup({ parts: 200 });
+  const long = await h.resolve('?p=180-9999999999');
+  assert.equal(long.files.length, 21);
+  assert.equal(h.calls.length, 1);
+  assert.equal(long.files[0].req.labels.cid, 279);
+  const short = await h.resolve('?p=181-');
+  assert.equal(short.files.length, 20);
+  assert.ok(qualityField(short.files[0]));
+  assert.equal(h.calls.filter((c) => c.kind === 'playurl').length, 20);
+});

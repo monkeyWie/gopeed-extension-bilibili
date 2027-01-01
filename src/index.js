@@ -1,9 +1,11 @@
-/* eslint-env es6 */
+/* eslint-env es2020 */
 import { Video } from '@renmu/bili-api';
 import manifest from '../manifest.json';
 import { enc } from './av2bv.js';
 
 const HDR = 125;
+// Each exact quality/size preview costs a separate playurl request.
+const MAX_DETAILED_PARTS = 20;
 
 function videoHeaders(req) {
   if (!req.extra?.header || !/(^|\.)bilibili\.com$/.test(new URL(req.rawUrl || req.url).hostname)) return;
@@ -65,6 +67,31 @@ async function resolveVideoURL(rawURL) {
   }
 }
 
+// A season entry can include every part of a video in the view response.
+function seasonPages(season) {
+  const pages = new Map();
+  for (const section of season?.sections || []) {
+    for (const episode of section.episodes || []) {
+      const bvid = episode.bvid || episode.arc?.bvid || (episode.aid && enc(BigInt(episode.aid)));
+      if (!bvid) continue;
+      const parts = episode.pages?.length ? episode.pages : [episode.page || episode];
+      for (const [index, part] of parts.entries()) {
+        const cid = part.cid || (index === 0 && episode.cid);
+        if (!cid || pages.has(String(cid))) continue;
+        const partNumber = Number.isInteger(part.page) && part.page > 0 ? part.page : index + 1;
+        pages.set(String(cid), {
+          bvid,
+          cid,
+          title: (parts.length > 1 && part.part?.trim()) || episode.title || episode.arc?.title,
+          partNumber: parts.length > 1 ? partNumber : undefined,
+          pic: part.first_frame || episode.arc?.pic,
+        });
+      }
+    }
+  }
+  return pages;
+}
+
 // https://www.npmjs.com/package/bilibili-api-ts
 // https://nemo2011.github.io/bilibili-api/
 gopeed.events.onResolve(async (ctx) => {
@@ -77,7 +104,6 @@ gopeed.events.onResolve(async (ctx) => {
   }
   const aid = getAid(url.pathname);
   if (aid) {
-    // eslint-disable-next-line no-undef
     videoId.bvid = enc(BigInt(aid));
   }
   if (!videoId.bvid) {
@@ -93,19 +119,15 @@ gopeed.events.onResolve(async (ctx) => {
   const browserPreview = !!ctx.req.browser?.anchor;
   // The toolbar lists all parts, while a row targets its own CID. Native URLs
   // retain their explicit ?p= range. UGC collections can span multiple BVIDs.
-  const season = browserPreview && (info.ugc_season || info.ugcSeason);
-  const episodes = new Map();
-  for (const section of season?.sections || []) {
-    for (const episode of section.episodes || []) {
-      const cid = episode.cid || episode.page?.cid;
-      const bv = episode.bvid || episode.arc?.bvid || (episode.aid && enc(BigInt(episode.aid)));
-      if (bv && cid) episodes.set(String(cid), { cid, bvid: bv, title: episode.title || episode.arc?.title, pic: episode.arc?.pic });
-    }
-  }
+  const requestedParts = browserPreview ? null : url.searchParams.get('p');
+  const sharedSeason = !browserPreview && !requestedParts && url.searchParams.get('share_from') === 'season';
+  const season = (browserPreview || sharedSeason) && (info.ugc_season || info.ugcSeason);
+  const episodes = seasonPages(season);
   const action = ctx.req.browser?.anchor?.id;
-  const explicitCollection = action === 'collection' || action === 'episode';
-  const collection = episodes.size > 0 && (explicitCollection || (episodes.size > 1 && info.pages.length === 1 &&
-    episodes.has(String(info.pages[0].cid))));
+  const explicitCollection = sharedSeason || action === 'collection' || action === 'episode';
+  const collection =
+    episodes.size > 0 &&
+    (explicitCollection || (episodes.size > 1 && info.pages.length === 1 && episodes.has(String(info.pages[0].cid))));
   if (explicitCollection && !collection) throw new MessageError('未获取到合集，请刷新页面后重试。');
   const pages = collection ? Array.from(episodes.values()) : info.pages;
   // 判断是否为分P视频
@@ -113,45 +135,59 @@ gopeed.events.onResolve(async (ctx) => {
   // 组装出要下载的视频P数
   let parts = [0];
   if (action === 'episode') {
-    const index = pages.findIndex(page => page.bvid === ctx.req.labels?.bvid);
-    if (index < 0) throw new MessageError('找不到所选合集视频，请刷新页面后重试。');
-    parts = [index];
+    parts = [];
+    for (const [index, page] of pages.entries()) {
+      if (page.bvid === ctx.req.labels?.bvid) parts.push(index);
+    }
+    if (!parts.length) throw new MessageError('找不到所选合集视频，请刷新页面后重试。');
   } else if (action === 'part') {
     const cid = ctx.req.labels?.cid;
-    const index = pages.findIndex(page => String(page.cid) === cid);
+    const index = pages.findIndex((page) => String(page.cid) === cid);
     if (collection || index < 0) throw new MessageError('找不到所选分 P，请刷新页面后重试。');
     parts = [index];
   } else if (isMultiPart) {
     // 获取分P参数，如果没有则默认下载所有分P
-    const p = browserPreview ? null : url.searchParams.get('p');
-    if (!p) {
+    if (!requestedParts) {
       parts = Array.from({ length: pages.length }, (_, i) => i);
     } else {
       // 如果是指定分p范围，格式为[start]-[end]，例如：?p=1-3 or ?p=1- or ?p=-3
-      const arr = p.split('-');
+      const arr = requestedParts.split('-');
       if (arr.length > 1) {
         let start = parseInt(arr[0]) || 1;
         let end = parseInt(arr[1]) || info.pages.length;
         if (start > end) {
           [start, end] = [end, start];
         }
+        end = Math.min(end, pages.length);
         parts = Array.from({ length: end - start + 1 }, (_, i) => i + start - 1);
       } else {
-        parts = [parseInt(p) - 1];
+        parts = [parseInt(requestedParts) - 1];
       }
       // 过滤掉不在范围内的分P
-      parts = parts.filter((p) => p >= 0 && p < info.pages.length);
+      parts = parts.filter((p) => p >= 0 && p < pages.length);
     }
   }
 
-  // A season may have hundreds of videos. Fetch DASH only for individual downloads.
-  const deferred = collection && action !== 'episode';
+  // Base the limit on the selected range, so a single part still gets exact choices.
+  const deferred = (collection && action !== 'episode') || parts.length > MAX_DETAILED_PARTS;
+  const partName = (index, resolution, extension) => {
+    const page = pages[index];
+    return videoFilename(
+      collection ? page.bvid : filenameId,
+      page.title || (deferred && page.part?.trim()) || info.title,
+      resolution,
+      isMultiPart ? page.partNumber || index + 1 : undefined,
+      extension
+    );
+  };
   const preference = deferred && {
     ...qualityField(
-      manifest.settings.find((field) => field.name === 'quality').options.map(({ label, value }) => ({
-        label: '优先 ' + label,
-        value,
-      }))
+      manifest.settings
+        .find((field) => field.name === 'quality')
+        .options.map(({ label, value }) => ({
+          label: '优先 ' + label,
+          value,
+        }))
     ),
     name: 'preferredQuality',
     title: '优先画质',
@@ -170,15 +206,23 @@ gopeed.events.onResolve(async (ctx) => {
         type: 'merged',
         quality: gopeed.settings.quality,
       };
-      const pageURL = collection ? `https://www.bilibili.com/video/${page.bvid}/` : ctx.req.url;
+      const partNumber = collection ? page.partNumber : p + 1;
+      const cover = page.first_frame || page.pic || info.pic;
+      const pageURL =
+        collection || deferred
+          ? `https://www.bilibili.com/video/${labels.bvid}/${partNumber ? '?p=' + partNumber : ''}`
+          : ctx.req.url;
       if (deferred) {
         const preferredQuality = gopeed.settings.quality;
-        const name = audio => videoFilename(page.bvid, page.title || info.title, null, p + 1, audio ? '.m4a' : '.mp4');
-        const options = [{ ...audioOnlyField(), value: false }, { ...preference, value: preferredQuality }];
+        const name = (audio) => partName(p, null, audio ? '.m4a' : '.mp4');
+        const options = [
+          { ...audioOnlyField(), value: false },
+          { ...preference, value: preferredQuality },
+        ];
         files.push({
           key: `video-${page.cid}`,
           name: name(false),
-          ...(page.pic ? { thumbnail: page.pic.replace(/^http:/, 'https:') } : {}),
+          ...(cover ? { thumbnail: cover.replace(/^http:/, 'https:') } : {}),
           options,
           onOptionsChange({ options: values }) {
             return { name: name(values.audioOnly), options: values.audioOnly ? options.slice(0, 1) : options };
@@ -198,8 +242,7 @@ gopeed.events.onResolve(async (ctx) => {
       const tracks = await mediaTracks(labels, { api: video, header, includeChoices: true });
       labels.selectedQuality = tracks.quality;
       labels.resolution = tracks.resolution;
-      const fileName = (resolution) =>
-        videoFilename(collection ? page.bvid : filenameId, page.title || info.title, resolution, isMultiPart ? p + 1 : undefined);
+      const fileName = (resolution) => partName(p, resolution);
       const hdr = tracks.qualities.find((choice) => choice.value === HDR);
       if (hdr) hasHDR = true;
       const qualities = tracks.qualities
@@ -234,7 +277,6 @@ gopeed.events.onResolve(async (ctx) => {
         // Remuxing changes container overhead even when both input lengths are known.
         return { size, sizeEstimated: size > 0 };
       };
-      const cover = page.first_frame || page.pic || info.pic;
       files.push({
         key: `video-${labels.cid}`,
         name: fileName(tracks.resolution + (tracks.quality === HDR ? '.HDR' : '')),
@@ -272,7 +314,7 @@ gopeed.events.onResolve(async (ctx) => {
       });
     }
   } catch (error) {
-    if (!browserPreview) {
+    if (!browserPreview && !deferred) {
       for (const file of files) await gopeed.runtime.blob.revokeObjectURL(file.req.url);
     }
     throw error;
@@ -301,7 +343,7 @@ gopeed.events.onResolve(async (ctx) => {
           const { cid, p } = file.req.labels;
           next.push({
             key: `danmaku-${cid}`,
-            name: videoFilename(collection ? pages[p].bvid : filenameId, pages[p].title || info.title, null, isMultiPart ? Number(p) + 1 : undefined, '.xml'),
+            name: partName(Number(p), null, '.xml'),
             req: { url: danmakuURL(cid) },
           });
         }
@@ -313,7 +355,8 @@ gopeed.events.onResolve(async (ctx) => {
 
 /** @param { import('gopeed').OnStartContext } ctx */
 gopeed.events.onStart(async (ctx) => {
-  if (ctx.task.meta.req.labels.type === 'danmaku') return ctx.task.meta.req.setUrl(danmakuURL(ctx.task.meta.req.labels.cid));
+  if (ctx.task.meta.req.labels.type === 'danmaku')
+    return ctx.task.meta.req.setUrl(danmakuURL(ctx.task.meta.req.labels.cid));
   if (ctx.task.meta.req.labels.type === 'merged') {
     await refreshMergedURL(ctx.task);
   } else {
